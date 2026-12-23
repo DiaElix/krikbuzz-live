@@ -1,0 +1,47 @@
+require("./setup");
+const test = require("node:test");
+const assert = require("node:assert");
+const mongoose = require("mongoose");
+
+const PORT = "5987"; // not 5000, so a running dev server does not clash
+
+// Tries until the server is listening, for up to 5 seconds.
+const fetchWhenReady = async (url) => {
+  for (let attempt = 0; ; attempt++) {
+    try {
+      return await fetch(url);
+    } catch (error) {
+      if (attempt === 50) throw error;
+      await new Promise((resolve) => setTimeout(resolve, 100));
+    }
+  }
+};
+
+test("db name is opt-in; server starts and answers", async () => {
+  const options = [];
+  mongoose.connect = async (uri, option) => {
+    options.push(option);
+  };
+
+  const connectDB = require("../config/db");
+  delete process.env.MONGODB_DB_NAME;
+  await connectDB();
+  process.env.MONGODB_DB_NAME = "krikbuzz";
+  await connectDB();
+  assert.deepEqual(options, [{}, { dbName: "krikbuzz" }]);
+
+  process.env.PORT = PORT;
+  require("../server");
+  const response = await fetchWhenReady(`http://127.0.0.1:${PORT}/`);
+  assert.equal(response.status, 200);
+  assert.equal((await response.json()).status, "Backend is running");
+  assert.deepEqual(mongoose.modelNames().sort(), [
+    "Commentary",
+    "Delivery",
+    "Innings",
+    "Match",
+    "Player",
+    "Team",
+    "User",
+  ]);
+});

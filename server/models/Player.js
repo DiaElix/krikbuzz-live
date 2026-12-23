@@ -37,4 +37,8 @@ const playerSchema = new mongoose.Schema(
   { timestamps: true }
 );
 
+// A team cannot have two players with the same name. MongoDB enforces this even
+// when two processes write at once. It also speeds up loading a team's squad.
+playerSchema.index({ team: 1, name: 1 }, { unique: true });
+
 module.exports = mongoose.model("Player", playerSchema);
