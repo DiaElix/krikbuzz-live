@@ -1,0 +1,58 @@
+
+require("dotenv").config();
+
+const express = require("express");
+const cors = require("cors");
+const connectDB = require("./config/db");
+
+
+const Team = require("./models/Team");
+const Player = require("./models/Player");
+const Match = require("./models/Match");
+const Innings = require("./models/Innings");
+const Delivery = require("./models/Delivery");
+const Commentary = require("./models/Commentary");
+
+
+const app = express();
+
+// Middleware
+app.use(cors());
+app.use(express.json());
+
+// Test route
+app.get("/", (req, res) => {
+  res.json({
+    message: "Welcome to Krikbuzz Live API!",
+    status: "Backend is running",
+  });
+});
+
+// Start server after connecting to MongoDB
+const startServer = async () => {
+  try {
+    await connectDB();
+
+    console.log("All database models loaded successfully!");
+
+    console.log({
+    Team: Team.modelName,
+    Player: Player.modelName,
+    Match: Match.modelName,
+    Innings: Innings.modelName,
+    Delivery: Delivery.modelName,
+    Commentary: Commentary.modelName,
+    });
+
+    const PORT = process.env.PORT || 5000;
+
+    app.listen(PORT, () => {
+      console.log(`Krikbuzz Live server running on port ${PORT}`);
+    });
+  } catch (error) {
+    console.error("Server startup failed:", error.message);
+    process.exit(1);
+  }
+};
+
+startServer();
