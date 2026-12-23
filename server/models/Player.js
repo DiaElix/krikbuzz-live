@@ -7,6 +7,7 @@ const playerSchema = new mongoose.Schema(
       type: String,
       required: true,
       trim: true,
+      maxlength: 100,
     },
 
     role: {
@@ -17,11 +18,13 @@ const playerSchema = new mongoose.Schema(
 
     battingStyle: {
       type: String,
+      trim: true,
       default: "",
     },
 
     bowlingStyle: {
       type: String,
+      trim: true,
       default: "",
     },
 

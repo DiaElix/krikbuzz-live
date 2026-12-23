@@ -7,6 +7,7 @@ const teamSchema = new mongoose.Schema(
       type: String,
       required: true,
       trim: true,
+      maxlength: 100,
     },
 
     shortName: {
@@ -15,12 +16,14 @@ const teamSchema = new mongoose.Schema(
       unique: true,
       uppercase: true,
       trim: true,
+      maxlength: 10,
     },
 
     country: {
       type: String,
       required: true,
       trim: true,
+      maxlength: 100,
     },
 
     logo: {

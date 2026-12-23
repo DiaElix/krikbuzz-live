@@ -6,6 +6,7 @@ const cors = require("cors");
 const connectDB = require("./config/db");
 
 
+const User = require("./models/User");
 const Team = require("./models/Team");
 const Player = require("./models/Player");
 const Match = require("./models/Match");
@@ -36,6 +37,7 @@ const startServer = async () => {
     console.log("All database models loaded successfully!");
 
     console.log({
+    User: User.modelName,
     Team: Team.modelName,
     Player: Player.modelName,
     Match: Match.modelName,

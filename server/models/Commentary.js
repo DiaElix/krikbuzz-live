@@ -24,16 +24,22 @@ const commentarySchema = new mongoose.Schema(
     overNumber: {
       type: Number,
       required: true,
+      min: 0,
+      validate: { validator: Number.isInteger, message: "overNumber must be a whole number" },
     },
 
     ballNumber: {
       type: Number,
       default: 0,
+      min: 0,
+      validate: { validator: Number.isInteger, message: "ballNumber must be a whole number" },
     },
 
     text: {
       type: String,
       required: true,
+      trim: true,
+      maxlength: 1000,
     },
 
     eventType: {

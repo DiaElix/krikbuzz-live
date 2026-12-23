@@ -24,6 +24,8 @@ const matchSchema = new mongoose.Schema(
     venue: {
       type: String,
       required: true,
+      trim: true,
+      maxlength: 150,
     },
 
     startTime: {
@@ -49,17 +51,46 @@ const matchSchema = new mongoose.Schema(
       default: null,
     },
 
+    // 0 = not started. A Test match has up to 4 innings.
     currentInnings: {
       type: Number,
       default: 0,
+      min: 0,
+      max: 4,
+      validate: { validator: Number.isInteger, message: "currentInnings must be a whole number" },
     },
 
     result: {
       type: String,
       default: "",
     },
+
+    // True unless the match comes from a real live-data provider.
+    // The app has no such provider yet, so matches are simulated by default.
+    isSimulated: {
+      type: Boolean,
+      default: true,
+    },
   },
   { timestamps: true }
 );
+
+// Works for both a plain ObjectId and a populated document.
+const idOf = (ref) => String(ref?._id ?? ref);
+
+// Rules that compare several fields. They run on save() and create(),
+// but not on updateOne() or findOneAndUpdate().
+matchSchema.pre("validate", function () {
+  if (this.team1 && this.team2 && idOf(this.team1) === idOf(this.team2)) {
+    this.invalidate("team2", "A team cannot play against itself");
+  }
+
+  if (
+    this.tossWinner &&
+    ![idOf(this.team1), idOf(this.team2)].includes(idOf(this.tossWinner))
+  ) {
+    this.invalidate("tossWinner", "Toss winner must be one of the two teams");
+  }
+});
 
 module.exports = mongoose.model("Match", matchSchema);

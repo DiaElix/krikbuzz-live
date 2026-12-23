@@ -3,9 +3,13 @@ const mongoose = require("mongoose");
 
 const connectDB = async () => {
   try {
-    await mongoose.connect(process.env.MONGODB_URI);
+    // Optional. When unset, MongoDB uses the name in MONGODB_URI, or "test".
+    const dbName = process.env.MONGODB_DB_NAME;
+
+    await mongoose.connect(process.env.MONGODB_URI, dbName ? { dbName } : {});
 
     console.log("MongoDB Atlas connected successfully!");
+    console.log("Using database:", mongoose.connection.name);
   } catch (error) {
     console.error("MongoDB connection failed:", error.message);
     process.exit(1);
