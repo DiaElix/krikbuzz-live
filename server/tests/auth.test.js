@@ -229,3 +229,46 @@ test("startup errors hide secrets, tokens and database details", () => {
   delete process.env.MONGODB_URI;
   assert.equal(redact("ordinary message"), "ordinary message");
 });
+
+test("startup errors hide the servers in MONGODB_URI, with or without a port", () => {
+  process.env.MONGODB_URI = "mongodb://dbadmin:S3cretPw@prod.internal:27017,mongo:27018/x";
+  const cases = [
+    ["getaddrinfo ENOTFOUND prod.internal", "getaddrinfo ENOTFOUND [hidden]"],
+    ["Lost prod.internal, then mongo.", "Lost [hidden], then [hidden]."],
+    ["Lost PROD.Internal:27017", "Lost [hidden]:27017"],
+    ["prod.internal:27017 mongo:27018", "[hidden] [hidden]"],
+    ["dbadmin:S3cretPw@prod.internal", "[hidden]:[hidden]@[hidden]"],
+    // Only whole names count, and a dot matches only a dot.
+    ["mongodb mongo-tools prodXinternal", "mongodb mongo-tools prodXinternal"],
+    ["mongodb://u:p@elsewhere/db", "[database address]"],
+  ];
+  for (const [text, expected] of cases) assert.equal(redact(text), expected);
+
+  process.env.MONGODB_URI = "mongodb+srv://dbadmin:S3cretPw@db.corp.example/x";
+  assert.equal(
+    redact("querySrv ENOTFOUND _mongodb._tcp.db.corp.example"),
+    "querySrv ENOTFOUND [hidden]"
+  );
+});
+
+test("startup errors hide servers that are not in MONGODB_URI", () => {
+  const cases = [
+    ["getaddrinfo ENOTFOUND shard-00.corp.example", "getaddrinfo ENOTFOUND [hidden]"],
+    ["getaddrinfo EAI_AGAIN db", "getaddrinfo EAI_AGAIN [hidden]"],
+    ["connection 3 to other.internal:27017 closed", "connection 3 to [hidden] closed"],
+    ["Server at db:27017 reports wire version 5", "Server at [hidden] reports wire version 5"],
+    [
+      "Host: a.internal. is not in the cert's altnames: DNS:b.internal, DNS:*.corp.example",
+      "Host: [hidden] is not in the cert's altnames: DNS:[hidden], DNS:[hidden]",
+    ],
+    ["Host: a.internal. is not cert's CN: b.internal", "Host: [hidden] is not cert's CN: [hidden]"],
+    // More exact labels are kept, and so are ordinary messages.
+    ["connect ECONNREFUSED 10.1.2.3:27017", "connect ECONNREFUSED [ip address]"],
+    ["connect ECONNREFUSED fe80:1234::1:27017", "connect ECONNREFUSED [ip address]"],
+    ["getaddrinfo ENOTFOUND a.abc.mongodb.net", "getaddrinfo ENOTFOUND [database address]"],
+    ["bad auth : Authentication failed.", "bad auth : Authentication failed."],
+    ["Server selection timed out after 30000 ms", "Server selection timed out after 30000 ms"],
+    ["JWT_SECRET must be set to at least 32 characters", "JWT_SECRET must be set to at least 32 characters"],
+  ];
+  for (const [text, expected] of cases) assert.equal(redact(text), expected);
+});

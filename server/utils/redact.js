@@ -24,6 +24,32 @@ const hideIPv6 = (text) =>
     return isIPv6(address) || isIPv6(withoutPort) ? "[ip address]" : match;
   });
 
+// Errors often name a server without its port or in different capitals, so the
+// servers in MONGODB_URI are looked for again here. Whole names only: a server
+// called "mongo" must not change the word "mongodb".
+const hideConfiguredServers = (text, uri) => {
+  const [, hosts = ""] = /^mongodb(?:\+srv)?:\/\/(?:.*@)?([^/?@]+)/i.exec(uri) ?? [];
+  const names = hosts.split(",").map((host) => host.replace(/:\d+$/, ""));
+  return names
+    .filter((name) => name.length >= 3)
+    .sort((a, b) => b.length - a.length)
+    .reduce((safe, name) => {
+      const exact = name.replace(/[^\w-]/g, "\\$&"); // "." means only a dot
+      return safe.replace(new RegExp(`(?<![\\w-])${exact}(?![\\w-])`, "gi"), "[hidden]");
+    }, text);
+};
+
+// A database can also announce servers that are not in MONGODB_URI. These are
+// recognised by where they appear. (?!\[) skips text that is already hidden.
+const hideOtherServers = (text) =>
+  text
+    // "getaddrinfo ENOTFOUND name", "querySrv ETIMEOUT name"
+    .replace(/\b((?:getaddrinfo|connect|query[A-Z]\w*) E[A-Z_]+) (?!\[)\S+/g, "$1 [hidden]")
+    // "connection 3 to name:27017 closed"
+    .replace(/(?<![\w.:-])(?=[\w.-]*[a-z])[\w.-]+:\d{4,5}\b/gi, "[hidden]")
+    // Certificate errors: "Host: name. is not in the cert's altnames: DNS:name"
+    .replace(/\b(Host: |DNS:|CN: )(?!\[)[^\s,]+/g, "$1[hidden]");
+
 // Hides sensitive values in startup error messages. Errors during requests are
 // handled by errorHandler, which does not log messages at all.
 const redact = (text) => {
@@ -41,7 +67,7 @@ const redact = (text) => {
     .replace(/\$2[aby]\$\d\d\$[./A-Za-z0-9]{53}/g, "[password hash]")
     .replace(/\beyJ[\w-]+\.[\w-]+\.[\w-]*/g, "[token]")
     .replace(/\b\d{1,3}(\.\d{1,3}){3}(:\d+)?\b/g, "[ip address]");
-  return hideIPv6(safe);
+  return hideOtherServers(hideConfiguredServers(hideIPv6(safe), MONGODB_URI));
 };
 
 module.exports = redact;
