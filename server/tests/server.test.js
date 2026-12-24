@@ -52,6 +52,13 @@ test("db name is opt-in; server starts and answers", async () => {
   assert.equal(me.status, 401);
   assert.deepEqual(await me.json(), { message: "Please log in" });
 
+  // So are the team and match routes. A bad ID is refused without a database.
+  for (const name of ["teams", "matches"]) {
+    const bad = await fetch(`http://127.0.0.1:${PORT}/api/${name}/bad-id`);
+    assert.equal(bad.status, 400);
+    assert.equal((await bad.json()).message, "Invalid ID");
+  }
+
   assert.deepEqual(mongoose.modelNames().sort(), [
     "Commentary",
     "Delivery",

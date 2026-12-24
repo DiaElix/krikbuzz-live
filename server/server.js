@@ -9,6 +9,8 @@ const errorHandler = require("./middleware/errorHandler");
 const redact = require("./utils/redact");
 const { checkJwtSecret } = require("./utils/token");
 const authRoutes = require("./routes/authRoutes");
+const teamRoutes = require("./routes/teamRoutes");
+const matchRoutes = require("./routes/matchRoutes");
 
 
 const User = require("./models/User");
@@ -35,6 +37,8 @@ app.get("/", (req, res) => {
 });
 
 app.use("/api/auth", authRoutes);
+app.use("/api/teams", teamRoutes);
+app.use("/api/matches", matchRoutes);
 
 // These must stay after all routes. Express runs them in this order.
 app.use(notFound);
