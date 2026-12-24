@@ -151,6 +151,55 @@ test("GET /api/matches filters by status, with the soonest upcoming first", asyn
   assert.deepEqual(await list("?status=completed"), [["Done", "Older"], { ...paging, total: 2 }]);
 });
 
+// Matches with every combination of the two fields. "Old" was saved before they existed.
+const makeFlagged = () => [
+  makeMatch("Demo live", "live", 20, { isSimulated: true, isDemo: true }),
+  makeMatch("Demo done", "completed", 19, { isSimulated: true, isDemo: true }),
+  makeMatch("Admin", "upcoming", 18, { isSimulated: true, isDemo: false }),
+  makeMatch("Real", "live", 17, { isSimulated: false, isDemo: false }),
+  makeMatch("Old", "completed", 16),
+];
+
+test("GET /api/matches filters by isSimulated and isDemo", async () => {
+  const flagged = makeFlagged();
+  assert.ok(!("isSimulated" in flagged[4]) && !("isDemo" in flagged[4]));
+  fakeCollection(Match, flagged);
+  const cases = {
+    "": ["Demo live", "Demo done", "Admin", "Real", "Old"],
+    "?isSimulated=true": ["Demo live", "Demo done", "Admin", "Old"],
+    "?isSimulated=false": ["Real"],
+    "?isDemo=true": ["Demo live", "Demo done"],
+    "?isDemo=false": ["Admin", "Real", "Old"],
+    "?isSimulated=true&isDemo=true": ["Demo live", "Demo done"],
+    "?isSimulated=true&isDemo=false": ["Admin", "Old"],
+    "?isSimulated=false&isDemo=false": ["Real"],
+    "?isSimulated=false&isDemo=true": [],
+    "?isDemo=true&status=live": ["Demo live"],
+    "?isSimulated=true&status=completed": ["Demo done", "Old"],
+    "?isDemo=false&status=upcoming": ["Admin"],
+  };
+  for (const [query, venues] of Object.entries(cases)) {
+    const paging = { page: 1, limit: 20, total: venues.length };
+    assert.deepEqual(await list(query), [venues, paging], query);
+  }
+  assert.deepEqual(await list("?isDemo=false&limit=2&page=2"), [
+    ["Old"],
+    { page: 2, limit: 2, total: 3 },
+  ]);
+});
+
+test("isSimulated finds matches by the value that is shown, and isDemo is not shown", async () => {
+  fakeCollection(Match, makeFlagged());
+  for (const value of [true, false]) {
+    const [, { matches }] = await get(`?isSimulated=${value}`);
+    assert.ok(matches.length > 0);
+    for (const match of matches) {
+      assert.equal(match.isSimulated, value, match.venue);
+      assert.ok(!("isDemo" in match));
+    }
+  }
+});
+
 test("GET /api/matches returns one page at a time", async () => {
   const paging = { limit: 2, total: 5 };
   assert.deepEqual(await list("?limit=2"), [["Later", "Sooner"], { ...paging, page: 1 }]);
@@ -204,6 +253,14 @@ test("GET /api/matches rejects bad queries without a database query", async () =
     ["?limit=5&limit=5", { limit }],
     ["?status=x&page=x&limit=x", { status, page, limit }],
   ];
+  for (const field of ["isSimulated", "isDemo"]) {
+    const errors = { [field]: `${field} must be true or false` };
+    const values = ["", "TRUE", "False", "1", "0", "yes", "null", "%20true", "constructor"];
+    for (const value of values) cases.push([`?${field}=${value}`, errors]);
+    cases.push([`?${field}=true&${field}=true`, errors]);
+    cases.push([`?${field}=true&${field}=false`, errors]);
+    cases.push([`?${field}=x&status=x&page=0`, { status, ...errors, page }]);
+  }
   for (const [query, errors] of cases) {
     assert.deepEqual(await get(query), [400, { message: "Validation failed", errors }], query);
   }
@@ -211,6 +268,7 @@ test("GET /api/matches rejects bad queries without a database query", async () =
 
   // Written as an operator, the name is not "status", so it has no effect.
   assert.equal((await list("?status[$ne]=live"))[1].total, 5);
+  assert.equal((await list("?isDemo[$ne]=true&isSimulated[$ne]=true"))[1].total, 5);
 });
 
 test("reading matches needs no login, but changing them does", async () => {

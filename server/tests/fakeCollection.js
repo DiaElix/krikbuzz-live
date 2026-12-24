@@ -7,14 +7,15 @@ const DRIVER_METHODS = Object.getOwnPropertyDescriptors(Collection.prototype);
 // Stands in for a MongoDB collection in offline tests. It supports only what the
 // app uses, and throws on anything it does not understand, so a test cannot pass
 // by accident.
-const exactly = (a, b) => String(a) === String(b);
+// MongoDB never finds a text or a missing field when it is asked for true or false.
+const exactly = (a, b) => (typeof b === "boolean" ? a === b : String(a) === String(b));
 const ignoringCase = (a, b) => String(a).toLowerCase() === String(b).toLowerCase();
 
 const matches = (doc, filter, same = exactly) =>
   Object.entries(filter).every(([field, wanted]) => {
     if (field === "$or") return wanted.some((part) => matches(doc, part, same));
     if (wanted?.$in) return wanted.$in.some((value) => same(doc[field], value));
-    if (wanted?.$ne) return !same(doc[field], wanted.$ne);
+    if (wanted?.$ne || wanted?.$ne === false) return !same(doc[field], wanted.$ne);
     if (wanted?.$lte instanceof Date && Object.keys(wanted).length === 1) {
       // MongoDB never finds a text or number when it is asked for a date.
       return doc[field] instanceof Date && doc[field] <= wanted.$lte;

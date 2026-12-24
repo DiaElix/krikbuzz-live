@@ -38,11 +38,28 @@ const publicMatch = (match) => ({
   isSimulated: match.isSimulated,
 });
 
-// Reads ?status=, ?page= and ?limit=, or throws a 400 naming each bad one.
-const readListQuery = ({ status, page = "1", limit = String(DEFAULT_LIMIT) }) => {
+// What ?isSimulated= and ?isDemo= look for. Matches saved before a field existed do not
+// have it, and MongoDB knows nothing of the model's defaults. So a match without
+// isSimulated must be found as simulated, which is also how it is shown, and a match
+// without isDemo as not a demo.
+const FLAGS = {
+  isSimulated: { true: { $ne: false }, false: false },
+  isDemo: { true: true, false: { $ne: true } },
+};
+
+// Reads the filters, ?page= and ?limit=, or throws a 400 naming each bad one.
+const readListQuery = ({ status, page = "1", limit = String(DEFAULT_LIMIT), ...others }) => {
   const errors = {};
+  const filter = {};
   if (status !== undefined && !STATUSES.includes(status)) {
     errors.status = `status must be one of: ${STATUSES.join(", ")}`;
+  }
+  if (status !== undefined) filter.status = status;
+  for (const [field, meanings] of Object.entries(FLAGS)) {
+    const value = others[field];
+    if (value === undefined) continue;
+    if (["true", "false"].includes(value)) filter[field] = meanings[value];
+    else errors[field] = `${field} must be true or false`;
   }
 
   // A repeated parameter arrives as a list. It is read as "1,2" and refused.
@@ -54,7 +71,7 @@ const readListQuery = ({ status, page = "1", limit = String(DEFAULT_LIMIT) }) =>
     return number;
   };
   const query = {
-    filter: status === undefined ? {} : { status },
+    filter,
     page: wholeNumber("page", page, MAX_PAGE),
     limit: wholeNumber("limit", limit, MAX_LIMIT),
   };
@@ -208,4 +225,12 @@ const deleteMatch = async (req, res) => {
   res.status(204).end(); // only after the change has been saved
 };
 
-module.exports = { listMatches, getMatch, createMatch, updateMatch, deleteMatch };
+module.exports = {
+  listMatches,
+  getMatch,
+  createMatch,
+  updateMatch,
+  deleteMatch,
+  publicMatch,
+  TEAMS,
+};
