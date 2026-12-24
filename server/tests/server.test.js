@@ -35,6 +35,12 @@ test("db name is opt-in; server starts and answers", async () => {
   const response = await fetchWhenReady(`http://127.0.0.1:${PORT}/`);
   assert.equal(response.status, 200);
   assert.equal((await response.json()).status, "Backend is running");
+
+  // Unknown addresses reach notFound and errorHandler in the real app.
+  const missing = await fetch(`http://127.0.0.1:${PORT}/nope`);
+  assert.equal(missing.status, 404);
+  assert.deepEqual(await missing.json(), { message: "Route not found: GET /nope" });
+
   assert.deepEqual(mongoose.modelNames().sort(), [
     "Commentary",
     "Delivery",

@@ -4,6 +4,8 @@ require("dotenv").config();
 const express = require("express");
 const cors = require("cors");
 const connectDB = require("./config/db");
+const notFound = require("./middleware/notFound");
+const errorHandler = require("./middleware/errorHandler");
 
 
 const User = require("./models/User");
@@ -28,6 +30,10 @@ app.get("/", (req, res) => {
     status: "Backend is running",
   });
 });
+
+// These must stay after all routes. Express runs them in this order.
+app.use(notFound);
+app.use(errorHandler);
 
 // Start server after connecting to MongoDB
 const startServer = async () => {
