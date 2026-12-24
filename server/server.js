@@ -8,6 +8,7 @@ const notFound = require("./middleware/notFound");
 const errorHandler = require("./middleware/errorHandler");
 const redact = require("./utils/redact");
 const { checkJwtSecret } = require("./utils/token");
+const authRoutes = require("./routes/authRoutes");
 
 
 const User = require("./models/User");
@@ -33,6 +34,8 @@ app.get("/", (req, res) => {
   });
 });
 
+app.use("/api/auth", authRoutes);
+
 // These must stay after all routes. Express runs them in this order.
 app.use(notFound);
 app.use(errorHandler);
@@ -42,6 +45,11 @@ const startServer = async () => {
   try {
     checkJwtSecret(); // before connecting, so a bad setting stops the server early
     await connectDB();
+    // Wait for the unique email index, which is what stops duplicate accounts.
+    // The original error could contain a user's email, so it is not logged.
+    await User.init().catch(() => {
+      throw new Error("Could not prepare the unique email index");
+    });
 
     console.log("All database models loaded successfully!");
 
