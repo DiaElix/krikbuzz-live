@@ -13,9 +13,11 @@ require("dotenv").config = () => ({ parsed: {} }); // these tests must never loa
 const test = require("node:test");
 const assert = require("node:assert");
 const http = require("node:http");
+const net = require("node:net");
 const os = require("node:os");
 const { fork } = require("node:child_process");
 const mongoose = require("mongoose");
+const { WebSocket } = require("ws");
 
 const { MongoClient, Collection, Db, BSON } = mongoose.mongo;
 const uri = getTestMongoUri(); // stops here if the address is not local
@@ -24,6 +26,7 @@ const ADDRESS = uri && `127.0.0.1:${new URL(uri).port}`;
 const SET_NAME = /^krikbuzz-tests-\w+$/;
 const DATABASE_NAME = /^simtest_[0-9a-f]{24}$/;
 const APP_NAME = "simulator-test"; // failures are made only for connections with this name
+const LOCAL = "127.0.0.1";
 
 // ---- Only the temporary database may be changed ----
 
@@ -74,33 +77,97 @@ const openApp = (name, options) => {
 // ---- The real server.js in another process ----
 
 // This file is also what the other process runs. It connects only to the database it was
-// told, and reports its port. "signal" stands in for Ctrl+C, which cannot be sent here.
+// told. "signal" stands in for Ctrl+C, which cannot be sent here. It tells the test:
+//   address, port   where it listens
+//   played          the number of each ball that this process has saved
+//   commit, at      when it asked MongoDB to save a ball, and when MongoDB confirmed it
+//                   or this process gave up
+//   signalAt        when the shutdown began
 const runServer = () => {
-  mongoose.connect = () => openApp(process.env.SIMULATOR_TEST_DATABASE);
+  const tell = (message) => process.connected && process.send(message);
+  mongoose.connect = async () => {
+    await openApp(process.env.SIMULATOR_TEST_DATABASE, { monitorCommands: true });
+    reportCommits(mongoose.connection.getClient(), tell);
+  };
   const { createServer } = http;
-  http.createServer = (app) => {
-    const server = createServer(app);
-    server.once("listening", () => process.send({ port: server.address().port }));
+  http.createServer = (...options) => {
+    const server = createServer(...options);
+    // server.js names only a port, so it would listen on every address of this computer.
+    server.listen = function (...values) {
+      assert.deepEqual(values, ["0"]); // what server.js asked for
+      return net.Server.prototype.listen.call(this, 0, LOCAL);
+    };
+    server.once("listening", () => tell(server.address()));
     return server;
   };
-  process.on("message", () => process.emit("SIGINT"));
+
+  // If the test asks for it, no turn starts before the test says "play".
+  let play;
+  const mayPlay = new Promise((resolve) => {
+    play = resolve;
+  });
+  if (process.env.SIMULATOR_TEST_WAITS !== "true") play();
+  const turns = require("../simulator/playTurn");
+  const { playTurn } = turns;
+  turns.playTurn = async (...options) => {
+    await mayPlay;
+    const turn = await playTurn(...options);
+    if (turn) tell({ played: turn.sequence });
+    return turn;
+  };
+
+  process.on("message", (message) => {
+    if (message === "play") return play();
+    tell({ signalAt: Date.now() });
+    process.emit("SIGINT");
+  });
+  // The test has ended or was killed, so nobody else would stop this process.
+  process.on("disconnect", () => process.exit(1));
   Object.assign(process.env, { SIMULATOR_ENABLED: "true", PORT: "0" });
   require("../server");
 };
 
-const startServer = () => {
+// Only the commits of balls. Other transactions just read.
+const reportCommits = (client, tell) => {
+  const balls = new Map(); // transaction -> number of the ball
+  const commits = new Set();
+  const keyOf = ({ lsid, txnNumber }) => `${lsid?.id.toString("hex")} ${txnNumber}`;
+  client.on("commandStarted", ({ requestId, commandName, command }) => {
+    if (command.insert === "deliveries") balls.set(keyOf(command), command.documents[0].sequence);
+    if (commandName !== "commitTransaction" || !balls.has(keyOf(command))) return;
+    commits.add(requestId);
+    tell({ commit: "asked", at: Date.now() });
+  });
+  const report = (commit) => ({ requestId }) => {
+    if (commits.delete(requestId)) tell({ commit, at: Date.now() });
+  };
+  client.on("commandSucceeded", report("confirmed"));
+  client.on("commandFailed", report("gaveUp"));
+};
+
+const startServer = ({ waits = false } = {}) => {
   const child = fork(__filename, [], {
     cwd: os.tmpdir(),
-    env: { ...process.env, SIMULATOR_TEST_DATABASE: current },
+    env: {
+      ...process.env,
+      SIMULATOR_TEST_DATABASE: current,
+      SIMULATOR_TEST_WAITS: String(waits),
+    },
     silent: true,
   });
-  const state = { child, output: "", code: undefined };
+  const state = { child, output: "", code: undefined, played: [] };
+  Object.assign(state, { asked: [], confirmed: [], gaveUp: [] }); // times of commits
   for (const stream of [child.stdout, child.stderr]) {
     stream.on("data", (text) => (state.output += text));
   }
-  child.on("message", ({ port }) => (state.port = port));
+  child.on("message", ({ played, commit, at, ...others }) => {
+    if (played) state.played.push(played);
+    if (commit) state[commit].push(at);
+    Object.assign(state, others); // address and port, or signalAt
+  });
   state.ended = new Promise((resolve) => {
     child.once("exit", (code) => {
+      state.endedAt = Date.now();
       state.code = code;
       resolve(code);
     });
@@ -124,6 +191,7 @@ function defineTests() {
   const { inspect, prepareSimulator } = require("../scripts/prepareSimulator");
   const { deleteMatch } = require("../controllers/matchController");
   const { deleteTeam } = require("../controllers/teamController");
+  const { createFollower } = require("../realtime/follower");
 
   let control; // a second connection, to look at the database from outside the app
   const created = [];
@@ -256,6 +324,12 @@ function defineTests() {
       assert.ok(performance.now() < end, `Not in time: ${message}`);
       await new Promise((resolve) => setTimeout(resolve, 50));
     }
+  };
+
+  // Waits for a real server, which must not be reachable from outside.
+  const started = async (server, text = /Simulator: started/) => {
+    await waitFor(() => text.test(server.output) && server.port, 20000, "the server started");
+    assert.equal(server.address, LOCAL);
   };
 
   // ---- The guard ----
@@ -485,9 +559,7 @@ function defineTests() {
   test("two servers share a match, and one takes over when the other stops", { skip }, (t) =>
     withDatabase(t, async (db) => {
       const servers = [startServer(), startServer()];
-      for (const server of servers) {
-        await waitFor(() => /Simulator: started/.test(server.output), 20000, "a server started");
-      }
+      for (const server of servers) await started(server);
       const turnIs = (least) => async () => (await simulationOf(db)).turn >= least;
       await waitFor(turnIs(4), 20000, "4 balls");
       servers[0].child.send("signal");
@@ -515,9 +587,10 @@ function defineTests() {
       const pick = (all) => names.map((name) => all[name]);
       const before = pick(await readAll(db));
       const server = startServer();
-      await waitFor(() => /stopped until/.test(server.output), 20000, "the simulator stopped");
+      await started(server, /stopped until/);
       assert.match(server.output, /The scores are damaged: innings 1 differs/);
-      const answer = await fetch(`http://127.0.0.1:${server.port}/api/teams`);
+      const url = `http://${LOCAL}:${server.port}/api/teams`;
+      const answer = await fetch(url, { signal: AbortSignal.timeout(10000) });
       assert.equal(answer.status, 200);
       assert.deepEqual(pick(await readAll(db)), before);
       await assert.rejects(player.next(), SimulatorError);
@@ -528,7 +601,7 @@ function defineTests() {
       const block = { blockConnection: true, blockTimeMS: 2000 };
       await setFailure("alwaysOn", { failCommands: ["commitTransaction"], ...block });
       const server = startServer();
-      await waitFor(() => /Simulator: started/.test(server.output), 20000, "the server started");
+      await started(server);
       await new Promise((resolve) => setTimeout(resolve, 700)); // the commit is waiting now
       assert.equal(await db.collection("deliveries").countDocuments(), 0);
       server.child.send("signal");
@@ -546,7 +619,7 @@ function defineTests() {
       ...{ failCommands: ["insert"], blockConnection: true, blockTimeMS: 7000 },
     });
     const server = startServer();
-    await waitFor(() => /Simulator: started/.test(server.output), 20000, "the server started");
+    await started(server);
     await new Promise((resolve) => setTimeout(resolve, 700)); // the turn is claimed now
     const code = await stop(server);
     const ended = performance.now();
@@ -572,7 +645,7 @@ function defineTests() {
         return code;
       });
       assert.equal(result.code, 1);
-      assert.ok(seconds >= 3.9 && seconds < 6, `the server ended after ${seconds} s`);
+      assert.ok(seconds >= 4.9 && seconds <= 7, `the server ended after ${seconds} s`);
       t.diagnostic(
         `ended after ${seconds.toFixed(1)} s; next ball ${result.seconds.toFixed(1)} s later`
       );
@@ -586,4 +659,322 @@ function defineTests() {
       });
       t.diagnostic(`next ball ${seconds.toFixed(1)} s after the server was killed`);
     }));
+
+  // ---- Live updates ----
+
+  // A viewer of a real server. "last" is the newest ball that it already has.
+  const connectViewer = async ({ port }, last) => {
+    const socket = new WebSocket(`ws://${LOCAL}:${port}/ws`);
+    const viewer = { updates: [], others: [], code: undefined };
+    viewer.balls = () => viewer.updates.flatMap(({ deliveries }) => deliveries);
+    socket.on("open", () =>
+      socket.send(JSON.stringify({ type: "subscribe", match: "demo", ...last }))
+    );
+    socket.on("message", (data) => {
+      const message = JSON.parse(data);
+      if (message.type === "subscribed") viewer.start = message;
+      else (message.type === "update" ? viewer.updates : viewer.others).push(message);
+    });
+    socket.on("error", (error) => (viewer.error = error));
+    socket.on("close", (code) => (viewer.code = code));
+    await waitFor(() => viewer.start ?? viewer.error, 15000, "the viewer is subscribed");
+    assert.equal(viewer.error, undefined);
+    return viewer;
+  };
+  const loadBalls = async ({ port }, match, { from, to }) => {
+    const query = `after=${from - 1}&limit=${to - from + 1}`;
+    const url = `http://${LOCAL}:${port}/api/matches/${match}/deliveries?${query}`;
+    const answer = await fetch(url, { signal: AbortSignal.timeout(10000) });
+    assert.equal(answer.status, 200);
+    return (await answer.json()).deliveries;
+  };
+  // Each ball once, in order, and as it is stored.
+  const checkBalls = async (db, balls, from) => {
+    const fields = ["sequence", "overNumber", "ballNumber", "runs", "extras", "isWicket"];
+    const pick = (ball) => fields.map((field) => ball[field]);
+    const stored = (await read(db, "deliveries")).slice(from - 1, from - 1 + balls.length);
+    assert.deepEqual(balls.map(({ sequence }) => sequence), balls.map((_, i) => from + i));
+    assert.deepEqual(balls.map(pick), stored.map(pick));
+  };
+
+  test("viewers of two servers get every ball, and can change the server", { skip }, (t) =>
+    withDatabase(t, async (db) => {
+      const servers = [startServer(), startServer()];
+      for (const server of servers) await started(server);
+      const viewers = await Promise.all(servers.map((server) => connectViewer(server)));
+      for (const viewer of viewers) {
+        await waitFor(() => viewer.balls().length >= 5, 40000, "5 live balls");
+      }
+      // The server that saves the balls is stopped, so the other one must take over.
+      if (servers[1].played.length > servers[0].played.length) {
+        servers.reverse();
+        viewers.reverse();
+      }
+      servers[0].child.send("signal");
+      assert.equal(await servers[0].ended, 0, servers[0].output);
+      await waitFor(() => viewers[0].code, 2000, "the viewer is told");
+      assert.equal(viewers[0].code, 1001);
+
+      const matchId = viewers[0].updates[0].matchId;
+      const { sequence: after } = viewers[0].balls().at(-1);
+      const [, other] = servers;
+      const back = await connectViewer(other, { matchId, after });
+      const { missed } = back.start;
+      const loaded = missed ? await loadBalls(other, matchId, missed) : [];
+      await waitFor(() => back.balls().length >= 3, 20000, "3 more live balls");
+      other.child.send("signal");
+      assert.equal(await other.ended, 0, other.output);
+      await waitFor(() => viewers[1].code && back.code, 2000, "the viewers are told");
+      assert.deepEqual([viewers[1].code, back.code], [1001, 1001]);
+
+      const { matches, balls } = await checkScores(db);
+      assert.equal(matches.length, 1);
+      const all = [...viewers[0].balls(), ...loaded, ...back.balls()];
+      await checkBalls(db, all, viewers[0].start.lastSequence + 1);
+      await checkBalls(db, viewers[1].balls(), viewers[1].start.lastSequence + 1);
+      assert.equal(all.at(-1).sequence, balls);
+      assert.equal(viewers[1].balls().at(-1).sequence, balls);
+      assert.deepEqual([...viewers, back].flatMap(({ others }) => others), []);
+
+      // Each ball was saved by one of the servers, and viewers of the other got it too.
+      const played = servers.map((server) => server.played);
+      const numbers = played.flat().sort((a, b) => a - b);
+      assert.deepEqual(numbers, Array.from({ length: balls }, (_, i) => i + 1));
+      const fromOther = servers.map(({ played: own }, i) =>
+        viewers[i].balls().filter(({ sequence }) => !own.includes(sequence)).length
+      );
+      assert.ok(fromOther[1] >= 3, "too few balls came from the other server");
+      assert.ok(played.every((own) => own.length > 0), "one server never saved a ball");
+      t.diagnostic(
+        `${balls} balls, saved by the servers: ${played.map((own) => own.length).join(" and ")}; ` +
+          `live from the other server: ${fromOther.join(" and ")}; with REST: ${loaded.length}`
+      );
+    }));
+
+  // MongoDB saves a commit at once, but does not say so until this is switched off. It
+  // concerns every connection, so nothing else may be written meanwhile.
+  const holdAnswers = (mode) =>
+    control.db("admin").command({ configureFailPoint: "hangBeforeWaitingForWriteConcern", mode });
+
+  // A server is stopped as soon as it has asked MongoDB to save ball 2. "hold" makes MongoDB
+  // slow, and "release" ends that. All times are counted from that request.
+  const stopDuringCommit = async (t, db, { hold, release = async () => {} }) => {
+    await fastPlayer(CAUGHT).next();
+    const change = { $set: { nextBallAt: new Date(0) } };
+    await db.collection("simulations").updateOne({}, change);
+    const before = await readAll(db);
+    const server = startServer({ waits: true });
+    await started(server);
+    const viewer = await connectViewer(server);
+    assert.equal(viewer.start.lastSequence, 1);
+    let savedAt;
+    try {
+      await hold();
+      server.child.send("play");
+      await waitFor(() => server.asked.length > 0, 10000, "the commit begins");
+      server.child.send("signal");
+      const [askedAt] = server.asked;
+      // Looks at the database until the ball is there, or the transaction has ended without it.
+      const watching = (async () => {
+        while (Date.now() < askedAt + 10000 || (await openTransactions()) > 0) {
+          if (await db.collection("deliveries").countDocuments({ sequence: 2 })) {
+            savedAt = Date.now();
+            return;
+          }
+          assert.ok(Date.now() < askedAt + 130000, "the transaction did not end");
+          await new Promise((resolve) => setTimeout(resolve, 20));
+        }
+      })();
+      await server.ended;
+      await release(askedAt);
+      await watching;
+      await waitFor(async () => (await openTransactions()) === 0, 130000, "no open transaction");
+    } finally {
+      await holdAnswers("off");
+      await setFailure("off");
+    }
+    await waitFor(() => viewer.code, 2000, "the viewer is told");
+    const after = (time) => time && (time - server.asked[0]) / 1000;
+    const times = {
+      signal: after(server.signalAt),
+      confirmed: after(server.confirmed[0]),
+      "gave up": after(server.gaveUp[0]),
+      saved: after(savedAt),
+      end: after(server.endedAt),
+    };
+    const shutdown = times.end - times.signal;
+    const shown = Object.entries({ ...times, shutdown }).map(
+      ([name, time]) => `${name} ${time === undefined ? "never" : `${time.toFixed(2)} s`}`
+    );
+    t.diagnostic(`after the commit was asked for: ${shown.join(", ")}`);
+    assert.equal(viewer.code, 1001);
+    assert.deepEqual(viewer.others, []);
+    assert.ok(times.signal < 1, "the shutdown began too late to prove anything");
+    assert.ok(shutdown <= 7, `the shutdown took ${shutdown} s`);
+    return { server, viewer, before, times, shutdown };
+  };
+  const openTransactions = async () =>
+    (await control.db("admin").command({ serverStatus: 1 })).transactions.currentOpen;
+
+  // Ball 2 is saved completely or not at all, and a new server goes on from there.
+  const checkContinues = async (t, db, { viewer, before, times }) => {
+    const { matches, balls } = await checkScores(db);
+    assert.equal(balls, times.saved === undefined ? 1 : 2);
+    if (balls === 1) {
+      const now = await readAll(db);
+      for (const name of ["matches", "innings", "deliveries", "commentaries", "simulations"]) {
+        assert.deepEqual(now[name], before[name], `${name} was half saved`);
+      }
+    }
+    const server = startServer();
+    await started(server);
+    const matchId = String(matches[0]._id);
+    const after = viewer.balls().at(-1)?.sequence ?? 1;
+    const back = await connectViewer(server, { matchId, after });
+    const { missed } = back.start;
+    const loaded = missed ? await loadBalls(server, matchId, missed) : [];
+    await waitFor(() => back.balls().length >= 2, 20000, "2 more live balls");
+    server.child.send("signal");
+    assert.equal(await server.ended, 0, server.output);
+    await checkBalls(db, [...viewer.balls(), ...loaded, ...back.balls()], 2);
+    assert.equal((await checkScores(db)).matches.length, 1);
+    t.diagnostic(`ball 2 was ${balls === 2 ? "saved" : "not saved"}; the match went on correctly`);
+  };
+  // Only one commit. Another one, of the last look for new balls, must not wait as well.
+  const holdCommit = (blockTimeMS) => () =>
+    setFailure(
+      { times: 1 },
+      { failCommands: ["commitTransaction"], blockConnection: true, blockTimeMS }
+    );
+
+  test("a ball that is confirmed 4 s into the shutdown still reaches viewers", { skip }, (t) =>
+    withDatabase(t, async (db) => {
+      const result = await stopDuringCommit(t, db, { hold: holdCommit(4000) });
+      const { server, viewer, times } = result;
+      assert.equal(server.code, 0, server.output);
+      assert.ok(times.confirmed >= 3.9 && times.confirmed <= times.end);
+      assert.deepEqual(viewer.balls().map(({ sequence }) => sequence), [2]);
+      await checkContinues(t, db, result);
+    }));
+
+  test("a commit that begins too late for the shutdown is not waited for", { skip }, (t) =>
+    withDatabase(t, async (db) => {
+      const result = await stopDuringCommit(t, db, { hold: holdCommit(10000) });
+      const { server, viewer, times, shutdown } = result;
+      assert.deepEqual([server.code, times.confirmed], [1, undefined], server.output);
+      assert.match(server.output, /stopped before everything had finished/);
+      assert.ok(shutdown >= 4.9, `the shutdown took only ${shutdown} s`);
+      assert.ok(times.saved === undefined || times.saved > times.end);
+      assert.deepEqual(viewer.updates, []);
+      await checkContinues(t, db, result);
+    }));
+
+  test("a saved ball whose confirmation comes too late is not lost", { skip }, (t) =>
+    withDatabase(t, async (db) => {
+      const release = async (askedAt) => {
+        const rest = askedAt + 10000 - Date.now();
+        await new Promise((resolve) => setTimeout(resolve, rest));
+        await holdAnswers("off");
+      };
+      const hold = () => holdAnswers("alwaysOn");
+      const result = await stopDuringCommit(t, db, { hold, release });
+      const { server, viewer, times, shutdown } = result;
+      assert.deepEqual([server.code, times.confirmed], [1, undefined], server.output);
+      assert.ok(shutdown >= 4.9, `the shutdown took only ${shutdown} s`);
+      // Otherwise MongoDB did not do what this test is about.
+      assert.ok(times.saved < 2, `the ball was saved after ${times.saved} s`);
+      // A regular look may have found it, because it really is saved.
+      assert.ok(viewer.balls().length <= 1);
+      t.diagnostic(`the viewer got ${viewer.balls().length} ball before the end`);
+      await checkContinues(t, db, result);
+    }));
+
+  // ---- Traffic ----
+
+  test("the traffic of a whole match", { skip }, (t) =>
+    withDatabase(t, async (db) => {
+      await mongoose.connection.close();
+      await openApp(db.databaseName, {
+        ...{ autoCreate: false, autoIndex: false, monitorCommands: true },
+      });
+      // A turn is a transaction that begins by claiming the simulation record. All else
+      // here comes from the follower.
+      const HEADER = 21; // bytes that MongoDB's protocol adds to each message
+      const turns = new Set();
+      const open = new Map();
+      const empty = () => ({ commands: 0, toDatabase: 0, fromDatabase: 0 });
+      let now = { simulator: empty(), follower: empty() };
+      const client = mongoose.connection.getClient();
+      client.on("commandStarted", ({ requestId, command }) => {
+        const key = `${command.lsid?.id.toString("hex")} ${command.txnNumber}`;
+        if (command.findAndModify === "simulations") turns.add(key);
+        const own = now[turns.has(key) ? "simulator" : "follower"];
+        own.commands++;
+        own.toDatabase += BSON.calculateObjectSize(command) + HEADER;
+        open.set(requestId, own);
+      });
+      client.on("commandSucceeded", ({ requestId, reply }) => {
+        open.get(requestId).fromDatabase += BSON.calculateObjectSize(reply) + HEADER;
+        open.delete(requestId);
+      });
+
+      let arrived;
+      const problems = [];
+      const follower = createFollower({
+        onEvent: (event) => (event.type === "update" ? arrived(event) : problems.push(event)),
+        logError: (line) => problems.push(line),
+      });
+      await follower.start();
+      const network = async () => (await control.db("admin").command({ serverStatus: 1 })).network;
+      const player = fastPlayer(seeded(3));
+      const balls = [];
+      const before = await network();
+      for (let turn; !turn?.isMatchOver; ) {
+        now = { simulator: empty(), follower: empty() };
+        const update = new Promise((resolve) => {
+          arrived = resolve;
+        });
+        turn = await player.next();
+        follower.wake(); // as server.js does it
+        assert.equal((await update).to, turn.sequence);
+        balls.push(now);
+      }
+      const after = await network();
+      await ends(follower.stop());
+      assert.deepEqual([problems, open.size], [[], 0]);
+      assert.equal((await checkScores(db)).balls, balls.length);
+
+      const show = (label, list) => {
+        for (const who of ["simulator", "follower"]) {
+          const mean = (field) =>
+            Math.round(list.reduce((sum, ball) => sum + ball[who][field], 0) / list.length);
+          t.diagnostic(
+            `${label}, ${who}: ${mean("commands")} commands, ${mean("fromDatabase")} bytes from ` +
+              `MongoDB, ${mean("toDatabase")} to it`
+          );
+        }
+      };
+      const middle = Math.floor(balls.length / 2);
+      t.diagnostic(`${balls.length} balls. Bytes for one ball, on average:`);
+      show("balls 2 to 11", balls.slice(1, 11));
+      show(`balls ${middle - 4} to ${middle + 5}`, balls.slice(middle - 5, middle + 5));
+      show("last 10 balls", balls.slice(-10));
+      show("whole match", balls);
+
+      // MongoDB counts by itself, and also counts what this test asks it.
+      const total = (field) =>
+        balls.reduce((sum, { simulator, follower: own }) => sum + simulator[field] + own[field], 0);
+      const ratios = [
+        total("fromDatabase") / Number(after.bytesOut - before.bytesOut),
+        total("toDatabase") / Number(after.bytesIn - before.bytesIn),
+      ];
+      t.diagnostic(`counted here, compared with MongoDB's own counters: ${ratios.join(" and ")}`);
+      for (const ratio of ratios) assert.ok(ratio > 0.9 && ratio < 1.1, String(ratio));
+    }));
+  // Only so that a test cannot hang.
+  const ends = (promise) =>
+    Promise.race([
+      promise,
+      new Promise((_, reject) => setTimeout(reject, 10000, new Error("It did not end")).unref()),
+    ]);
 }
