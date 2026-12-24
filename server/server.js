@@ -6,6 +6,8 @@ const cors = require("cors");
 const connectDB = require("./config/db");
 const notFound = require("./middleware/notFound");
 const errorHandler = require("./middleware/errorHandler");
+const redact = require("./utils/redact");
+const { checkJwtSecret } = require("./utils/token");
 
 
 const User = require("./models/User");
@@ -38,6 +40,7 @@ app.use(errorHandler);
 // Start server after connecting to MongoDB
 const startServer = async () => {
   try {
+    checkJwtSecret(); // before connecting, so a bad setting stops the server early
     await connectDB();
 
     console.log("All database models loaded successfully!");
@@ -58,7 +61,7 @@ const startServer = async () => {
       console.log(`Krikbuzz Live server running on port ${PORT}`);
     });
   } catch (error) {
-    console.error("Server startup failed:", error.message);
+    console.error("Server startup failed:", redact(error.message));
     process.exit(1);
   }
 };

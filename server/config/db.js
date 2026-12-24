@@ -1,5 +1,6 @@
 
 const mongoose = require("mongoose");
+const redact = require("../utils/redact");
 
 const connectDB = async () => {
   try {
@@ -11,7 +12,7 @@ const connectDB = async () => {
     console.log("MongoDB Atlas connected successfully!");
     console.log("Using database:", mongoose.connection.name);
   } catch (error) {
-    console.error("MongoDB connection failed:", error.message);
+    console.error("MongoDB connection failed:", redact(error.message));
     process.exit(1);
   }
 };
