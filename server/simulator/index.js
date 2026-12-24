@@ -36,6 +36,10 @@ const createSimulator = ({
   let running; // the promise of start()
   let isStopping = false;
   let endPause = () => {};
+  let endCheck;
+  const checkEnded = new Promise((resolve) => {
+    endCheck = resolve;
+  });
 
   // A problem with the log must not stop the match.
   const write = (writeLine, text) => {
@@ -59,18 +63,23 @@ const createSimulator = ({
   const isPrepared = async () => {
     try {
       const { isReady, conflicts, missing } = await check();
+      if (isStopping) return false; // nobody waits for the answer any more
       if (isReady) return true;
       const problems = [...conflicts, ...missing.map((item) => `missing: ${item}`)];
       write(logError, `not started, because the database is not ready. ${problems.join("; ")}`);
       write(logError, "for a full report, run: npm run prepare-simulator");
     } catch (error) {
+      if (isStopping) return false; // probably only because the connection was closed
       write(logError, `not started, because the check failed. ${explain(error)}`);
     }
     return false;
   };
 
   const run = async () => {
-    if (isStopping || !(await isPrepared()) || isStopping) return;
+    if (isStopping) return;
+    // stop() may end this wait, because the check only reads. A turn is never left alone.
+    const isReady = await Promise.race([isPrepared(), checkEnded]);
+    if (!isReady || isStopping) return;
     write(log, "started");
 
     let failures = 0; // in a row
@@ -106,10 +115,11 @@ const createSimulator = ({
     // The promise ends when the simulator does, and never rejects.
     start: () => (running ??= run()),
     // Starts no more turns. The promise ends when a turn that is being played has ended.
-    // Such a turn cannot be cancelled.
+    // Such a turn cannot be cancelled. A check of the database is not waited for.
     stop: async () => {
       isStopping = true;
       endPause();
+      endCheck();
       await running;
     },
   };

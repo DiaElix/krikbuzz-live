@@ -3,6 +3,7 @@ require("dotenv").config();
 
 const http = require("node:http");
 const { once } = require("node:events");
+const { tracingChannel } = require("node:diagnostics_channel");
 const express = require("express");
 const mongoose = require("mongoose");
 const cors = require("cors");
@@ -57,9 +58,13 @@ const isSimulatorEnabled = () => {
   return setting === "true";
 };
 
-const TURN_DEADLINE = 4000; // milliseconds to finish the ball being played
-const CLOSE_DEADLINE = 1000; // milliseconds to close the database connection
-const SAME_KEY_PRESS = 500; // milliseconds
+// Milliseconds. Requests and the ball being played are finished at the same time, and the
+// database is closed after both. SHUTDOWN_DEADLINE limits all of it together.
+const REQUEST_DEADLINE = 5000;
+const TURN_DEADLINE = 5000;
+const CLOSE_DEADLINE = 1000;
+const SHUTDOWN_DEADLINE = 6000;
+const SAME_KEY_PRESS = 500;
 
 // Returns whether "work" succeeded in time. Never rejects.
 const finishes = (work, deadline) =>
@@ -68,27 +73,121 @@ const finishes = (work, deadline) =>
     new Promise((resolve) => setTimeout(() => resolve(false), deadline)),
   ]);
 
-// Ends the ball being played before the program stops, after at most 5 seconds. If that
-// is too short, closing the connection asks MongoDB to undo the ball. If even that fails,
-// MongoDB undoes it by itself later, and the demo waits until then. A ball is always
-// saved completely or not at all.
+// Express reports here when each handler starts, and when the promise it returned has
+// ended. See "Diagnostics" in the documentation of the "router" package.
+const handlerEvents = tracingChannel("express.router.request");
+
+// Notes which requests are not finished. Must be called before the server listens.
+//
+// A request is finished when its answer was sent or its connection was lost, AND all its
+// handlers have ended. The first alone is not enough: if a client leaves, its handler
+// still uses the database.
+//
+// RULE FOR HANDLERS: await all database work, or return its promise. Work that is started
+// and left alone cannot be seen here, so the database could close before it is done.
+//
+// server.close() alone is not enough either: it also waits for connections that a browser
+// keeps open after its answer, and still accepts new requests on them.
+const trackRequests = (server) => {
+  const unfinished = new Set();
+  const requests = new WeakMap(); // finds a request by its response
+  let isClosing = false;
+  let onEmpty = () => {};
+
+  const update = (request) => {
+    if (request.isOpen || request.handlers.size > 0) {
+      unfinished.add(request);
+    } else if (unfinished.delete(request) && unfinished.size === 0) {
+      onEmpty();
+    }
+  };
+  const closeAfterwards = (res) => {
+    if (!res.headersSent) res.setHeader("Connection", "close");
+  };
+
+  // First, so that no handler has started yet.
+  server.prependListener("request", (req, res) => {
+    const request = { res, isOpen: true, handlers: new Set() };
+    requests.set(res, request);
+    update(request);
+    if (isClosing) closeAfterwards(res);
+    // "close" comes once: after the answer, or when the connection is lost.
+    res.once("close", () => {
+      request.isOpen = false;
+      update(request);
+    });
+  });
+
+  const handlerEnded = (handler) => {
+    const request = requests.get(handler.res);
+    if (request?.handlers.delete(handler)) update(request);
+  };
+  handlerEvents.subscribe({
+    start: (handler) => {
+      const request = requests.get(handler.res);
+      if (!request) return; // from another server
+      request.handlers.add(handler);
+      update(request);
+    },
+    // A handler that returned a promise has neither yet, and ends with "asyncEnd".
+    end: (handler) => {
+      if ("result" in handler || "error" in handler) handlerEnded(handler);
+    },
+    asyncEnd: handlerEnded,
+  });
+
+  // Accepts no new connections. The promise ends when every request is finished.
+  const finish = () =>
+    new Promise((resolve) => {
+      isClosing = true;
+      onEmpty = resolve;
+      server.close();
+      for (const { res } of unfinished) closeAfterwards(res);
+      if (unfinished.size === 0) resolve();
+    });
+
+  // Returns whether every request was finished in time. The others are cut off.
+  return async () => {
+    const isDone = await finishes(finish, REQUEST_DEADLINE);
+    server.closeAllConnections();
+    return isDone;
+  };
+};
+
+// Ends open requests and the ball being played before the program stops. If the ball needs
+// too long, closing the connection usually asks MongoDB to undo it, but not always, and
+// nothing here confirms that it was undone. If it was not, MongoDB undoes it by itself
+// later, and the demo waits until then. If it was just being saved, it may also have been
+// saved. A ball is always saved completely or not at all.
 //
 // "npm start" can pass Ctrl+C on, so one key press may arrive twice. Signals in the first
 // SAME_KEY_PRESS milliseconds therefore count as one. A later one stops the program at once.
 //
-// On Windows, nodemon ends the program by force when it restarts, so none of this runs.
-const shutDownOnSignals = (server, simulator) => {
+// Use "npm start" while the simulator is on. With "npm run dev" on Windows, nodemon ends
+// the program by force, both when it restarts and on Ctrl+C, so this cannot finish. No
+// ball is half saved then, but the demo can pause for up to about 90 seconds.
+const shutDownOnSignals = (finishRequests, simulator) => {
   let isShuttingDown = false;
   let mayForce = false;
+
+  // Returns whether everything was finished.
+  const finishAll = async () => {
+    const [areFinished, isTurnOver] = await Promise.all([
+      finishRequests(),
+      finishes(() => simulator.stop(), TURN_DEADLINE),
+    ]);
+    // Last, because requests and the ball need the database.
+    const isClosed = await finishes(() => mongoose.disconnect(), CLOSE_DEADLINE);
+    return areFinished && isTurnOver && isClosed;
+  };
 
   const shutDown = async () => {
     let isClean = false;
     try {
       console.log("Shutting down. Press Ctrl+C again to stop at once.");
-      server.close(); // accepts no new requests
-      const isTurnOver = await finishes(() => simulator.stop(), TURN_DEADLINE);
-      const isClosed = await finishes(() => mongoose.disconnect(), CLOSE_DEADLINE);
-      isClean = isTurnOver && isClosed;
+      await finishes(async () => {
+        isClean = await finishAll();
+      }, SHUTDOWN_DEADLINE);
       if (!isClean) console.error("Server stopped before everything had finished");
     } finally {
       process.exit(isClean ? 0 : 1);
@@ -139,6 +238,7 @@ const startServer = async () => {
     const PORT = process.env.PORT || 5000;
 
     const server = http.createServer(app);
+    const finishRequests = usesSimulator ? trackRequests(server) : undefined;
     server.listen(PORT);
     // Waits for the port to open. Throws if it cannot, for example because another
     // program is using it. Anything that needs a running server belongs after this.
@@ -151,7 +251,7 @@ const startServer = async () => {
     if (usesSimulator) {
       const { createSimulator } = require("./simulator"); // not loaded if it is off
       const simulator = createSimulator();
-      shutDownOnSignals(server, simulator);
+      shutDownOnSignals(finishRequests, simulator);
       simulator.start(); // never rejects, and the API does not wait for it
     }
   } catch (error) {

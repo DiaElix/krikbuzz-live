@@ -21,6 +21,7 @@ const { DEMO_TEAMS } = require("../simulator/demoData");
 const { playTurn, SimulatorError } = require("../simulator/playTurn");
 const { createSimulator } = require("../simulator");
 const { inspect } = require("../scripts/prepareSimulator");
+const { createToken } = require("../utils/token");
 
 const START = Date.parse("2027-01-01T10:00:00Z");
 const SECRET = "mongodb://admin:hunter22@secret-host.invalid:27017";
@@ -362,10 +363,48 @@ test("stopping before or during the check plays nothing", async (t) => {
   const during = build([ball()], { check });
   during.simulator.start();
   await advance(t, 100);
-  const stopped = during.simulator.stop();
+  await ends(during.simulator.stop()); // although the check needs 400 ms more
   await advance(t, 60000, 500);
-  await ends(stopped);
-  assert.deepEqual([during.times, during.logs], [[], []]);
+  assert.deepEqual([during.times, during.logs, during.errors], [[], [], []]);
+});
+
+test("a check that ends after stopping plays nothing and logs nothing", async (t) => {
+  useClock(t);
+  const results = [
+    async () => READY,
+    async () => ({ isReady: false, conflicts: ["a conflict"], missing: ["a team"] }),
+    fails(new Error(SECRET)),
+  ];
+  for (const result of results) {
+    let endCheck;
+    const held = new Promise((resolve) => {
+      endCheck = resolve;
+    });
+    const { simulator, times, logs, errors } = build([ball()], { check: () => held.then(result) });
+    const started = simulator.start();
+    await settle();
+    await ends(simulator.stop());
+    await ends(started);
+    endCheck();
+    await advance(t, 5000);
+    assert.deepEqual([times, logs, errors], [[], [], []]);
+  }
+});
+
+test("stopping at the moment the check ends plays nothing", async (t) => {
+  useClock(t);
+  for (let steps = 0; steps < 8; steps++) {
+    const { simulator, times, logs } = build([ball({ work: 50 })]);
+    simulator.start(); // the check ends within a few steps
+    for (let step = 0; step < steps; step++) await null;
+    const before = times.length; // a turn may have begun already, and is then finished
+    const stopped = simulator.stop();
+    await advance(t, 100);
+    await ends(stopped);
+    await advance(t, 5000);
+    assert.equal(times.length, before, `stopped after ${steps} steps`);
+    assert.equal(logs.length, before * 2); // "started" and "stopped", or neither
+  }
 });
 
 // ---- The check of the database ----
@@ -675,13 +714,13 @@ test("a signal finishes the turn, closes the database and exits", async (t) => {
   }
 });
 
-test("a turn gets 4 s to finish and the database 1 s to close, and then it exits", async (t) => {
+test("a turn gets 5 s to finish and the database 1 s to close, and then it exits", async (t) => {
   const { exits, steps, signal, errors } = await startForShutdown(t, {
     stop: forever,
     disconnect: forever,
   });
   signal();
-  await advance(t, 3975);
+  await advance(t, 4975);
   assert.deepEqual(steps, ["stop"]);
   await advance(t, 25);
   assert.deepEqual(steps, ["stop", "disconnect"]);
@@ -690,6 +729,16 @@ test("a turn gets 4 s to finish and the database 1 s to close, and then it exits
   await advance(t, 25);
   assert.deepEqual(exits, [1]);
   assert.deepEqual(errors, ["Server stopped before everything had finished"]);
+});
+
+test("a turn that ends after 4.5 s is a clean shutdown", async (t) => {
+  const stop = () => sleep(4500);
+  const { exits, steps, signal, errors } = await startForShutdown(t, { stop });
+  signal();
+  await advance(t, 4475);
+  assert.deepEqual([steps, exits], [["stop"], []]);
+  await advance(t, 25);
+  assert.deepEqual([steps.at(-1), exits, errors], ["closed", [0], []]);
 });
 
 test("a shutdown step that fails is not logged in detail, and still exits", async (t) => {
@@ -754,4 +803,341 @@ test("a shutdown during the commit of a real turn saves that ball completely", a
   assert.deepEqual([db.docs.Match.length, db.docs.Innings.length], [1, 1]);
   assert.equal(db.docs.Simulation[0].turn, 1);
   checkBalls();
+});
+
+// ---- Requests during a shutdown ----
+
+// Waits for the operating system, for example for a connection. Fails if nothing happens.
+const until = async (condition, message) => {
+  for (let tries = 0; !condition(); tries++) {
+    assert.ok(tries < 100000, `This did not happen: ${message}`);
+    await new Promise((resolve) => setImmediate(resolve));
+  }
+};
+// A connection that stays open after its answer, as a browser's does.
+const openConnection = (t, port, text = "") => {
+  const client = { answer: "", isConnected: false, isClosed: false };
+  client.socket = net.connect(port, "127.0.0.1", () => {
+    client.isConnected = true;
+  });
+  client.socket.on("data", (data) => {
+    client.answer += data;
+  });
+  client.socket.on("error", (error) => {
+    client.error = error.code;
+  });
+  client.socket.on("close", () => {
+    client.isClosed = true;
+  });
+  client.socket.write(text);
+  t.after(() => client.socket.destroy());
+  return client;
+};
+const GET_TEAMS = "GET /api/teams HTTP/1.1\r\nHost: test\r\n\r\n";
+const OK = /^HTTP\/1\.1 200 OK\r\n[^]*Connection: close\r\n[^]*\{"teams":\[\]\}$/;
+
+// Like startForShutdown, but the list of teams is answered only when a test says so.
+const startWithRequests = async (t, count, options) => {
+  const started = await startForShutdown(t, options);
+  const { port } = started.state.server.address(); // not known any more after closing
+  const waiting = [];
+  t.mock.method(Team, "find", () => ({
+    sort: () => new Promise((resolve, reject) => waiting.push({ resolve, reject })),
+  }));
+  const clients = [];
+  while (clients.length < count) {
+    clients.push(openConnection(t, port, GET_TEAMS));
+    await until(() => waiting.length === clients.length, "the request arrives");
+  }
+  return { ...started, port, waiting, clients };
+};
+
+test("open requests are answered before the database closes", async (t) => {
+  const started = await startWithRequests(t, 2);
+  const { exits, steps, signal, waiting, clients, errors, port } = started;
+  signal();
+  await advance(t, 3000);
+  assert.deepEqual([steps, exits], [["stop", "turn over"], []]);
+
+  // Nobody new can connect.
+  const late = openConnection(t, port);
+  await until(() => late.isClosed, "the new connection is refused");
+  assert.deepEqual([late.isConnected, late.error], [false, "ECONNREFUSED"]);
+
+  waiting[1].resolve([]); // not the first one, which must still be waited for
+  await until(() => clients[1].isClosed, "the second request is answered");
+  await advance(t, 1500);
+  assert.deepEqual([steps.includes("disconnect"), exits], [false, []]);
+
+  waiting[0].resolve([]);
+  await until(() => clients[0].isClosed && exits.length > 0, "the first request is answered");
+  for (const { answer } of clients) assert.match(answer, OK);
+  assert.deepEqual(steps, ["stop", "turn over", "disconnect", "closed"]);
+  assert.deepEqual([exits, errors], [[0], []]);
+});
+
+test("the ball is still waited for after the last request, and closes with it", async (t) => {
+  const stop = () => sleep(3000);
+  const { exits, steps, signal, waiting, clients } = await startWithRequests(t, 1, { stop });
+  signal();
+  await advance(t, 1000);
+  waiting[0].resolve([]);
+  await until(() => clients[0].isClosed, "the request is answered");
+  await advance(t, 1975);
+  assert.deepEqual([steps, exits], [["stop"], []]);
+  await advance(t, 25);
+  assert.deepEqual([steps.at(-1), exits], ["closed", [0]]);
+});
+
+test("a request that never finishes is cut off after 5 s", async (t) => {
+  const { exits, steps, signal, clients, errors } = await startWithRequests(t, 1);
+  signal();
+  await advance(t, 4975);
+  assert.deepEqual([clients[0].isClosed, steps, exits], [false, ["stop", "turn over"], []]);
+  await advance(t, 25);
+  await until(() => clients[0].isClosed, "the request is cut off");
+  assert.equal(clients[0].answer, "");
+  assert.deepEqual([steps.at(-1), exits], ["closed", [1]]);
+  assert.deepEqual(errors, ["Server stopped before everything had finished"]);
+});
+
+test("if nothing finishes, the whole shutdown takes 6 s", async (t) => {
+  const options = { stop: forever, disconnect: forever };
+  const { exits, steps, signal } = await startWithRequests(t, 1, options);
+  signal();
+  await advance(t, 4975);
+  assert.deepEqual(steps, ["stop"]); // the database is not closed under an open request
+  await advance(t, 1000);
+  assert.deepEqual([steps, exits], [["stop", "disconnect"], []]);
+  await advance(t, 25);
+  assert.deepEqual(exits, [1]);
+  await advance(t, 10000, 500);
+  assert.equal(exits.length, 1);
+});
+
+test("the 6 s hold even if one step ignores its own limit", async (t) => {
+  const { exits, signal, state } = await startForShutdown(t);
+  const { race } = Promise;
+  let races = 0;
+  t.mock.method(Promise, "race", (all) => {
+    races++;
+    return races === 1 ? race.call(Promise, all) : forever(); // the first is for everything
+  });
+  signal();
+  await advance(t, 5975);
+  assert.deepEqual([exits, state.server.listening], [[], false]);
+  await advance(t, 25);
+  assert.deepEqual(exits, [1]);
+});
+
+test("the work of a client that has left is finished before the database closes", async (t) => {
+  for (const isEarly of [true, false]) {
+    const { exits, steps, signal, waiting, clients } = await startWithRequests(t, 1);
+    if (!isEarly) signal();
+    clients[0].socket.destroy();
+    await until(() => clients[0].isClosed, "the client leaves");
+    if (isEarly) signal();
+    await advance(t, 3000);
+    assert.deepEqual([steps, exits], [["stop", "turn over"], []]);
+    waiting[0].resolve([]);
+    await until(() => exits.length > 0, "the server exits");
+    assert.deepEqual([steps.at(-1), exits], ["closed", [0]]);
+    t.mock.timers.reset();
+    t.mock.restoreAll();
+  }
+});
+
+test("every database step of a client that has left is waited for", async (t) => {
+  const { exits, steps, signal, state } = await startForShutdown(t);
+  const waiting = [];
+  const step = () => new Promise((resolve) => waiting.push(resolve));
+  t.mock.method(User, "findById", step);
+  t.mock.method(Team, "exists", () => ({ collation: step }));
+  t.mock.method(Team, "create", step);
+  const body = JSON.stringify({ name: "A", shortName: "B", country: "C" });
+  const client = openConnection(
+    t,
+    state.server.address().port,
+    [
+      "POST /api/teams HTTP/1.1",
+      "Host: test",
+      `Authorization: Bearer ${createToken(newId())}`,
+      "Content-Type: application/json",
+      `Content-Length: ${body.length}`,
+      "",
+      body,
+    ].join("\r\n")
+  );
+  await until(() => waiting.length === 1, "the first step");
+  client.socket.destroy();
+  await until(() => client.isClosed, "the client leaves");
+  signal();
+  // The user is loaded by one handler, and the rest is done by another.
+  for (const [index, result] of [{ role: "admin" }, null, { name: "A" }].entries()) {
+    await advance(t, 1000);
+    assert.equal(waiting.length, index + 1);
+    assert.deepEqual([steps.includes("disconnect"), exits], [false, []]);
+    waiting[index](result);
+  }
+  await until(() => exits.length > 0, "the server exits");
+  assert.deepEqual([steps.at(-1), exits], ["closed", [0]]);
+});
+
+test("work that fails is finished too, with or without its client", async (t) => {
+  const { exits, signal, waiting, clients, errors } = await startWithRequests(t, 2);
+  clients[0].socket.destroy();
+  signal();
+  await advance(t, 100);
+  waiting[0].reject(new Error(SECRET));
+  await advance(t, 100);
+  assert.deepEqual(exits, []); // the other one is still open
+  waiting[1].reject(new Error(SECRET));
+  await until(() => exits.length > 0, "the server exits");
+  await until(() => clients[1].isClosed, "the connection closes");
+  assert.match(clients[1].answer, /^HTTP\/1\.1 500 [^]*Connection: close/);
+  assert.deepEqual(exits, [0]);
+  assert.doesNotMatch([clients[1].answer, ...errors].join(), NO_SECRETS);
+});
+
+test("the work of a client that has left gets 5 s at most", async (t) => {
+  const { exits, steps, signal, clients, errors } = await startWithRequests(t, 1);
+  clients[0].socket.destroy();
+  signal();
+  await advance(t, 4975);
+  assert.deepEqual([steps, exits], [["stop", "turn over"], []]);
+  await advance(t, 25);
+  assert.deepEqual([steps.at(-1), exits], ["closed", [1]]);
+  assert.deepEqual(errors, ["Server stopped before everything had finished"]);
+});
+
+test("requests that share a connection are followed separately", async (t) => {
+  const { exits, steps, signal, waiting, clients } = await startWithRequests(t, 1);
+  waiting[0].resolve([]);
+  await until(() => /"teams"/.test(clients[0].answer), "the first answer");
+  assert.equal(clients[0].isClosed, false);
+  // Two more at once. Node answers them in order, so the last one gets no answer.
+  clients[0].socket.write(GET_TEAMS + GET_TEAMS);
+  await until(() => waiting.length === 3, "both arrive");
+  signal();
+  await advance(t, 100);
+  waiting[1].resolve([]);
+  await until(() => clients[0].isClosed, "the connection closes");
+  await advance(t, 1000);
+  assert.deepEqual([steps.includes("disconnect"), exits], [false, []]); // the last one works
+  waiting[2].resolve([]);
+  await until(() => exits.length > 0, "the server exits");
+  assert.deepEqual(exits, [0]);
+  assert.equal(clients[0].answer.match(/HTTP\/1\.1 200/g).length, 2);
+});
+
+test("a handler that goes on after its answer is waited for", async (t) => {
+  // server.js uses cors() for every request, so a stand-in for it can go on working.
+  const file = require.resolve("cors");
+  const saved = require.cache[file];
+  let endWork;
+  const work = new Promise((resolve) => {
+    endWork = resolve;
+  });
+  const slow = async (req, res, next) => {
+    next();
+    await work;
+  };
+  require.cache[file] = { ...saved, exports: () => slow };
+  t.after(() => {
+    require.cache[file] = saved;
+  });
+  const { exits, steps, signal, state } = await startForShutdown(t);
+  const { port } = state.server.address();
+  const client = openConnection(t, port, "GET / HTTP/1.1\r\nHost: test\r\n\r\n");
+  await until(() => /Backend is running/.test(client.answer), "the answer");
+  signal();
+  await advance(t, 1000);
+  assert.deepEqual([steps, exits], [["stop", "turn over"], []]);
+  endWork();
+  await until(() => exits.length > 0, "the server exits");
+  assert.deepEqual(exits, [0]);
+});
+
+test("a client that leaves while sending its request is not waited for", async (t) => {
+  const { exits, signal, state } = await startForShutdown(t);
+  const text = [
+    "POST /api/auth/login HTTP/1.1",
+    "Host: test",
+    "Content-Type: application/json",
+    "Content-Length: 50",
+    "",
+    "{",
+  ].join("\r\n");
+  let arrived = false;
+  state.server.once("request", () => {
+    arrived = true;
+  });
+  const client = openConnection(t, state.server.address().port, text);
+  await until(() => arrived, "the request begins");
+  signal();
+  await advance(t, 100);
+  assert.deepEqual(exits, []);
+  client.socket.destroy();
+  await until(() => exits.length > 0, "the server exits"); // the clock does not move
+  assert.deepEqual(exits, [0]);
+});
+
+test("open connections without a request do not delay the shutdown", async (t) => {
+  const { exits, signal, state } = await startForShutdown(t);
+  const { port } = state.server.address();
+  const used = openConnection(t, port, "GET / HTTP/1.1\r\nHost: test\r\n\r\n");
+  const unused = openConnection(t, port);
+  const unfinished = openConnection(t, port, "GET / HTTP/1.1\r\nHost: te");
+  const all = [used, unused, unfinished];
+  await until(() => /Backend is running/.test(used.answer), "an answer");
+  await until(() => all.every(({ isConnected }) => isConnected), "all connect");
+  await settle();
+  assert.equal(used.isClosed, false);
+  signal();
+  await until(() => exits.length > 0, "the server exits"); // the clock does not move
+  assert.deepEqual(exits, [0]);
+  await until(() => all.every(({ isClosed }) => isClosed), "all are closed");
+});
+
+test("a request that arrives completely only during the shutdown is answered too", async (t) => {
+  const { exits, signal, waiting, clients, port } = await startWithRequests(t, 1);
+  const slow = openConnection(t, port, GET_TEAMS.slice(0, 30));
+  await until(() => slow.isConnected, "the slow client connects");
+  await settle();
+  signal();
+  await advance(t, 100);
+  slow.socket.write(GET_TEAMS.slice(30));
+  await until(() => waiting.length === 2, "the rest arrives");
+  waiting[0].resolve([]);
+  await until(() => clients[0].isClosed, "the first request is answered");
+  await advance(t, 100);
+  assert.deepEqual(exits, []);
+  waiting[1].resolve([]);
+  await until(() => exits.length > 0, "the server exits");
+  await until(() => slow.isClosed, "the connection closes");
+  assert.match(slow.answer, OK);
+  assert.deepEqual(exits, [0]);
+});
+
+test("a second Ctrl+C does not wait for open requests", async (t) => {
+  const { exits, steps, signal } = await startWithRequests(t, 1);
+  signal();
+  await advance(t, 475);
+  signal();
+  assert.deepEqual(exits, []);
+  await advance(t, 25);
+  signal();
+  assert.deepEqual([exits, steps], [[1], ["stop", "turn over"]]);
+});
+
+test("Ctrl+C during a check that hangs ends the server at once", async (t) => {
+  const plays = [];
+  const createStuck = () => createSimulator({ play: async () => plays.push(1), check: forever });
+  const { signals, exits, errors, logs } = await startServer(t, "true", createStuck);
+  t.mock.method(mongoose, "disconnect", async () => {});
+  useClock(t);
+  signals.SIGINT[0]();
+  await until(() => exits.length > 0, "the server exits"); // the clock does not move
+  assert.deepEqual([exits, errors, plays], [[0], [], []]);
+  assert.doesNotMatch(logs.join(), /Simulator:/);
 });
