@@ -58,12 +58,14 @@ const isSimulatorEnabled = () => {
   return setting === "true";
 };
 
-// Milliseconds. Requests and the ball being played are finished at the same time, and the
-// database is closed after both. SHUTDOWN_DEADLINE limits all of it together.
+// Milliseconds. Requests and the ball being played are finished at the same time. A ball that
+// is certainly saved is then sent to the viewers. After all that, the database and the
+// viewers' connections are closed. SHUTDOWN_DEADLINE limits all of it together.
 const REQUEST_DEADLINE = 5000;
 const TURN_DEADLINE = 5000;
+const LAST_BALL_DEADLINE = 1000; // realtime/socket.js divides it into reading and sending
 const CLOSE_DEADLINE = 1000;
-const SHUTDOWN_DEADLINE = 6000;
+const SHUTDOWN_DEADLINE = 7000;
 const SAME_KEY_PRESS = 500;
 
 // Returns whether "work" succeeded in time. Never rejects.
@@ -166,18 +168,36 @@ const trackRequests = (server) => {
 // Use "npm start" while the simulator is on. With "npm run dev" on Windows, nodemon ends
 // the program by force, both when it restarts and on Ctrl+C, so this cannot finish. No
 // ball is half saved then, but the demo can pause for up to about 90 seconds.
-const shutDownOnSignals = (finishRequests, simulator) => {
+//
+// Viewers get the last ball only if it is certainly saved. If its turn failed or takes too
+// long, it may still be saved later, and nobody can know that here. Then nothing more is
+// sent. In any case viewers connect again, and load what they miss with the REST API.
+const shutDownOnSignals = (finishRequests, simulator, live) => {
   let isShuttingDown = false;
   let mayForce = false;
 
-  // Returns whether everything was finished.
+  // Returns whether the ball being played was finished in time, saved or not.
+  const finishTurn = async () => {
+    let isConfirmed = false;
+    const isOver = await finishes(async () => {
+      isConfirmed = await simulator.stop();
+    }, TURN_DEADLINE);
+    // Decided only once. If the turn ends later, that changes nothing any more.
+    if (isOver && isConfirmed) await finishes(() => live.finish(), LAST_BALL_DEADLINE);
+    else live.abandon();
+    return isOver;
+  };
+
+  // Returns whether everything was finished. What viewers did not get does not count,
+  // because it is saved.
   const finishAll = async () => {
-    const [areFinished, isTurnOver] = await Promise.all([
-      finishRequests(),
-      finishes(() => simulator.stop(), TURN_DEADLINE),
+    live.refuseNew();
+    const [areFinished, isTurnOver] = await Promise.all([finishRequests(), finishTurn()]);
+    // Last, because requests, the ball and the last look at it need the database.
+    const [, isClosed] = await Promise.all([
+      finishes(() => live.close(), CLOSE_DEADLINE),
+      finishes(() => mongoose.disconnect(), CLOSE_DEADLINE),
     ]);
-    // Last, because requests and the ball need the database.
-    const isClosed = await finishes(() => mongoose.disconnect(), CLOSE_DEADLINE);
     return areFinished && isTurnOver && isClosed;
   };
 
@@ -237,8 +257,19 @@ const startServer = async () => {
 
     const PORT = process.env.PORT || 5000;
 
-    const server = http.createServer(app);
-    const finishRequests = usesSimulator ? trackRequests(server) : undefined;
+    let server;
+    let live;
+    let finishRequests;
+    if (usesSimulator) {
+      // Not loaded if the simulator is off, because only its match has live updates.
+      const { createLiveUpdates, isLiveRequest } = require("./realtime/socket");
+      live = createLiveUpdates();
+      server = http.createServer({ shouldUpgradeCallback: isLiveRequest }, app);
+      server.on("upgrade", live.handleUpgrade);
+      finishRequests = trackRequests(server);
+    } else {
+      server = http.createServer(app);
+    }
     server.listen(PORT);
     // Waits for the port to open. Throws if it cannot, for example because another
     // program is using it. Anything that needs a running server belongs after this.
@@ -250,8 +281,8 @@ const startServer = async () => {
 
     if (usesSimulator) {
       const { createSimulator } = require("./simulator"); // not loaded if it is off
-      const simulator = createSimulator();
-      shutDownOnSignals(finishRequests, simulator);
+      const simulator = createSimulator({ onTurn: live.wake });
+      shutDownOnSignals(finishRequests, simulator, live);
       simulator.start(); // never rejects, and the API does not wait for it
     }
   } catch (error) {

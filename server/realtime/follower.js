@@ -185,6 +185,7 @@ const createFollower = ({ onEvent, logError = (line) => console.error(line) }) =
     const { matchId, turn, nextBallAt } = await readSimulation();
     let last = 0;
     if (matchId !== null) {
+      if (own.isOver) throw new Error("Stopped while it began");
       ({ last } = await atOneMoment((session) => loadCount(matchId, session)));
     }
     own.cursor = { matchId, last };
@@ -216,6 +217,7 @@ const createFollower = ({ onEvent, logError = (line) => console.error(line) }) =
       if (own.isOver) return;
       own.isWoken = false;
       own.isNews = false;
+      const isLast = own.isFinishing; // before the first read, so that this look sees all
       try {
         const simulation = await readSimulation();
         if (own.isOver) return;
@@ -232,6 +234,7 @@ const createFollower = ({ onEvent, logError = (line) => console.error(line) }) =
         if (isDamage(error)) askForResync(own);
         wait = Math.min(1000 * 2 ** (failures - 1), MAX_RETRY_WAIT);
       }
+      if (isLast) return;
     }
   };
 
@@ -245,6 +248,7 @@ const createFollower = ({ onEvent, logError = (line) => console.error(line) }) =
         turn: null, // the newest turn whose balls were all sent
         isBlocked: false, // whether damaged data stops the updates, and viewers were told
         isOver: false,
+        isFinishing: false,
         isWoken: false,
         endPause() {},
       };
@@ -274,7 +278,18 @@ const createFollower = ({ onEvent, logError = (line) => console.error(line) }) =
       run.isWoken = true;
       run.endPause();
     },
-    // Sends nothing more. The promise ends when no database work is left.
+    // Looks one last time, from now on, and sends what it finds. The promise ends after that,
+    // also if it failed. If it takes too long, call stop().
+    finish: async () => {
+      if (run) {
+        run.isFinishing = true;
+        run.isWoken = true;
+        run.endPause();
+      }
+      await Promise.all(running);
+    },
+    // Sends nothing more, and moves the cursor no more, even if a read is still running. The
+    // promise ends when no database work is left.
     stop: async () => {
       if (run) {
         run.isOver = true;

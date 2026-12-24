@@ -25,8 +25,11 @@ const explain = (error) => {
   }
 };
 
-// Tests pass their own "play", "check", "clock" and log functions.
+// "onTurn" is called after each ball that was saved, until stop() is called. It gets nothing,
+// because whoever wants to know the ball must read it from the database. Tests pass the
+// other functions.
 const createSimulator = ({
+  onTurn = () => {},
   play = playTurn,
   check = inspect,
   clock = () => Date.now(),
@@ -35,6 +38,7 @@ const createSimulator = ({
 } = {}) => {
   let running; // the promise of start()
   let isStopping = false;
+  let isConfirmed = false; // see stop()
   let endPause = () => {};
   let endCheck;
   const checkEnded = new Promise((resolve) => {
@@ -75,6 +79,26 @@ const createSimulator = ({
     return false;
   };
 
+  // A problem of whoever wants to know must not stop the match either.
+  const tell = () => {
+    try {
+      onTurn();
+    } catch (error) {
+      write(logError, `a saved ball could not be announced. ${explain(error)}`);
+    }
+  };
+
+  // Only a ball that playTurn returned is certainly saved. After an error, it can be saved
+  // all the same, and no error says for certain that it is not. If no ball was due, nothing
+  // was played, so the answer from before still holds.
+  const playOne = async () => {
+    const wasConfirmed = isConfirmed;
+    isConfirmed = false;
+    const turn = await play();
+    isConfirmed = turn ? true : wasConfirmed;
+    return turn;
+  };
+
   const run = async () => {
     if (isStopping) return;
     // stop() may end this wait, because the check only reads. A turn is never left alone.
@@ -86,9 +110,10 @@ const createSimulator = ({
     while (!isStopping) {
       let wait = MIN_WAIT;
       try {
-        const turn = await play();
+        const turn = await playOne();
         failures = 0;
         if (turn) {
+          if (!isStopping) tell(); // after stop(), its answer says what happened
           // This time is after the commit, so the next ball is at least MIN_WAIT later.
           const untilDue = turn.nextBallAt.getTime() - clock() + MARGIN;
           wait = Math.min(Math.max(untilDue, MIN_WAIT), MAX_WAIT);
@@ -116,11 +141,15 @@ const createSimulator = ({
     start: () => (running ??= run()),
     // Starts no more turns. The promise ends when a turn that is being played has ended.
     // Such a turn cannot be cancelled. A check of the database is not waited for.
+    //
+    // Returns whether the last ball that was tried is certainly saved. It is false if none
+    // was tried.
     stop: async () => {
       isStopping = true;
       endPause();
       endCheck();
       await running;
+      return isConfirmed;
     },
   };
 };

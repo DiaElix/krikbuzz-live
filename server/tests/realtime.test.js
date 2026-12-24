@@ -473,7 +473,7 @@ test("a problem that is repaired without a new ball is over too", async (t) => {
   assert.equal(events.length, 1);
 });
 
-test("a second problem further on is told too, also in the next match", async (t) => {
+test("a second problem further on is told too", async (t) => {
   await play(3);
   const { follower, events, look } = build(t);
   await follower.start();
@@ -541,14 +541,14 @@ test("while the first read hangs, starting again and again adds no more reads", 
   }
   const last = follower.start();
   await settle();
-  assert.equal(reads.length, 1);
+  assert.equal(reads.length, 1); // of the first one
   beforeRead = async () => {};
   release();
   await ends(last);
   await ends(Promise.all(stops));
-  // The first one was already reading. The others never read anything.
-  assert.deepEqual(await ends(Promise.all(starts)), ["started", ...Array(4).fill("failed")]);
-  assert.equal(reads.length, 4);
+  // The first one gives up after that read. The next ones never read, and the last one starts.
+  assert.deepEqual(await ends(Promise.all(starts)), Array(5).fill("failed"));
+  assert.equal(reads.length, 3);
   assert.equal(follower.position().lastSequence, 2);
   assert.deepEqual(errors, []);
 });
@@ -595,6 +595,62 @@ test("stopping waits for the read in progress, and sends nothing after it", asyn
   // Starting again begins at the newest ball.
   await follower.start();
   assert.equal(follower.position().lastSequence, 2);
+});
+
+test("the last look finds an unannounced ball, and nothing is sent after it", async (t) => {
+  await play();
+  const { follower, events } = build(t);
+  await follower.start();
+  await play(2);
+  let isOver = false;
+  follower.finish().then(() => {
+    isOver = true;
+  });
+  await settle();
+  assert.equal(isOver, true); // it did not wait for the next regular look
+  assert.deepEqual(events.map(brief), [[2, 3]]);
+  await play();
+  follower.wake();
+  await settle();
+  assert.equal(events.length, 1);
+});
+
+test("the last look starts anew if another look is already running", async (t) => {
+  await play();
+  const { follower, events } = build(t);
+  await follower.start();
+  let release;
+  reads = [];
+  beforeRead = async (count) => {
+    if (count !== 2) return;
+    await new Promise((resolve) => {
+      release = resolve;
+    });
+  };
+  await play();
+  follower.wake();
+  await until(() => release); // this look has already seen the simulation record
+  const finishing = follower.finish();
+  await play();
+  release();
+  await ends(finishing);
+  assert.equal(events.at(-1).to, 3);
+  assert.equal(follower.position().lastSequence, 3);
+});
+
+test("a last look that fails is not tried again", async (t) => {
+  await play();
+  const { follower, events } = build(t);
+  await follower.start();
+  await play();
+  reads = [];
+  beforeRead = async () => {
+    throw new Error(SECRET);
+  };
+  await ends(follower.finish());
+  assert.equal(reads.length, 1);
+  assert.deepEqual(events, []);
+  assert.equal(follower.position().lastSequence, 1);
 });
 
 // A clock that moves only when the test says so.
@@ -670,6 +726,7 @@ const pretendFollower = () => {
       position: () => own.position,
       problem: () => null,
       wake: () => own.wakes++,
+      finish: async () => own.finish?.(),
       stop: async () => {
         own.stops++;
       },
@@ -1388,7 +1445,7 @@ test("closing ends all connections and accepts no new ones", async (t) => {
   for (const client of [polite, waiting]) {
     assert.deepEqual(await client.closes(), [1001, "server_closing"]);
   }
-  t.mock.timers.tick(999);
+  t.mock.timers.tick(799);
   await settle();
   assert.deepEqual([rude.destroyed, isClosed], [false, false]);
   t.mock.timers.tick(1);
@@ -1396,6 +1453,129 @@ test("closing ends all connections and accepts no new ones", async (t) => {
   assert.equal(rude.destroyed, true);
   follower.send({ type: "update" }); // reaches nobody, and does no harm
   assert.equal(polite.messages.length, 1);
+});
+
+test("after refuseNew(), only viewers who are there get updates", async (t) => {
+  const follower = pretendFollower();
+  const { live, port, connect } = await serve(t, { follow: follower.follow });
+  const [viewer, late] = [await connect(), await connect()];
+  viewer.send(SUBSCRIBE);
+  await viewer.gets(1);
+  live.refuseNew();
+  assert.equal(await statusOf(port, "/ws"), 503);
+  late.send(SUBSCRIBE);
+  assert.equal(await isServed(late), true);
+  assert.equal(follower.starts, 1); // the late one starts nothing
+  follower.send({ type: "update", from: 8 });
+  await viewer.gets(2);
+  assert.equal(await isServed(late), true);
+  assert.deepEqual(late.messages, []);
+  await ends(live.close());
+  for (const client of [viewer, late]) assert.equal((await client.closes())[0], 1001);
+});
+
+for (const step of ["finish", "abandon"]) {
+  test(`a read that is still running after ${step}() sends nothing later`, async (t) => {
+    await play();
+    const { live, connect, errors } = await serve(t);
+    const client = await connect();
+    client.send(SUBSCRIBE);
+    await client.gets(1);
+    await play();
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    let release;
+    reads = [];
+    beforeRead = async (count) => {
+      if (count !== 9) return; // everything but the last part is already read
+      await new Promise((resolve) => {
+        release = resolve;
+      });
+    };
+    let isOver = false;
+    if (step === "finish") {
+      live.finish().then(() => {
+        isOver = true;
+      });
+    } else {
+      live.wake();
+    }
+    await until(() => release);
+    if (step === "finish") {
+      t.mock.timers.tick(799);
+      await settle();
+      assert.equal(isOver, false);
+      t.mock.timers.tick(1);
+      await settle();
+      assert.equal(isOver, true);
+    } else {
+      live.abandon();
+    }
+    release();
+    await settle();
+    live.wake();
+    await settle();
+    assert.equal(await isServed(client), true);
+    assert.deepEqual(client.messages.map(brief), [["subscribed", 1]]);
+    assert.equal(reads.length, 9);
+    assert.deepEqual(errors, []);
+  });
+}
+
+test("a viewer who still waits for the start hears nothing after abandon()", async (t) => {
+  await play();
+  const { live, connect } = await serve(t);
+  let release;
+  beforeRead = async (count) => {
+    if (count !== 1) return;
+    await new Promise((resolve) => {
+      release = resolve;
+    });
+  };
+  const client = await connect();
+  client.send(SUBSCRIBE);
+  await until(() => release);
+  live.refuseNew();
+  live.abandon();
+  release();
+  await settle();
+  assert.equal(await isServed(client), true);
+  assert.deepEqual(client.messages, []);
+  assert.equal(reads.length, 1);
+  await ends(live.close());
+  assert.equal((await client.closes())[0], 1001);
+});
+
+test("finish() waits until its update is accepted, but 0.2 s at most", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  for (const isAccepted of [true, false]) {
+    const follower = pretendFollower();
+    follower.finish = () => follower.send({ type: "update", from: 8 });
+    const { live, connect } = await serve(t, { follow: follower.follow });
+    const client = await connect();
+    client.send(SUBSCRIBE);
+    await client.gets(1);
+    let accept;
+    const { send } = WebSocket.prototype;
+    const mocked = t.mock.method(WebSocket.prototype, "send", function (text, done) {
+      return send.call(this, text, () => {
+        accept = done;
+      });
+    });
+    let isOver = false;
+    live.finish().then(() => {
+      isOver = true;
+    });
+    await until(() => accept);
+    t.mock.timers.tick(199);
+    await settle();
+    assert.equal(isOver, false);
+    if (isAccepted) accept();
+    else t.mock.timers.tick(1);
+    await settle();
+    assert.equal(isOver, true);
+    assert.equal(follower.stops, 1);
+    mocked.mock.restore();
+  }
 });
 
 for (const moment of ["start", "read of a new ball"]) {

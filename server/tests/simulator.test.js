@@ -7,6 +7,7 @@ const assert = require("node:assert");
 const http = require("node:http");
 const net = require("node:net");
 const mongoose = require("mongoose");
+const { WebSocket } = require("ws");
 const fakeCollection = require("./fakeCollection");
 const { fakeTransactions } = fakeCollection;
 const Team = require("../models/Team");
@@ -481,13 +482,112 @@ const slowNextCommit = (wait) => {
   };
 };
 
+test("each saved ball is announced once, right after its turn, and nothing else is", async (t) => {
+  useClock(t);
+  const steps = [];
+  const saved = (name) => async () => {
+    steps.push(name);
+    return ball()();
+  };
+  const error = new Error(SECRET);
+  const turns = [saved("ball 1"), notDue, fails(error), saved("ball 2"), notDue];
+  const { simulator } = build(turns, { onTurn: (...values) => steps.push(["told", ...values]) });
+  simulator.start();
+  await advance(t, 20000);
+  assert.deepEqual(steps, ["ball 1", ["told"], "ball 2", ["told"]]);
+  await ends(simulator.stop());
+});
+
+test("an error while announcing a ball does not stop the match", async (t) => {
+  useClock(t);
+  const onTurn = () => {
+    throw new Error(SECRET);
+  };
+  const { simulator, times, errors } = build([ball(), ball(), ball()], { onTurn });
+  simulator.start();
+  await advance(t, 7000);
+  assert.equal(times.length, 3); // no turn is tried again, and none is left out
+  assert.equal(errors.length, 3);
+  assert.doesNotMatch(errors.join(), NO_SECRETS);
+  assert.equal(await simulator.stop(), true);
+});
+
+const unknownResult = () =>
+  new mongoose.mongo.MongoServerError({
+    ...{ message: SECRET, code: 50 }, // the driver does not ask again after this one
+    errorLabels: ["UnknownTransactionCommitResult"],
+  });
+const CONFIRMED = [
+  [[], false],
+  [["null"], false],
+  [["ball"], true],
+  [["ball", "null", "null"], true],
+  [["ball", "error"], false],
+  [["ball", "damage"], false],
+  [["ball", "unknown"], false],
+  [["ball", "error", "null"], false],
+  [["error", "null", "ball", "null"], true],
+];
+for (const [names, expected] of CONFIRMED) {
+  test(`after [${names}], the last ball is confirmed: ${expected}`, async (t) => {
+    useClock(t);
+    const turns = {
+      null: notDue,
+      ball: ball(),
+      error: fails(new Error(SECRET)),
+      damage: fails(new SimulatorError("The scores are damaged")),
+      unknown: fails(unknownResult()),
+    };
+    // After the last one, a turn is not due for ever, so nothing more changes.
+    const { simulator } = build(names.map((name) => turns[name]));
+    simulator.start();
+    await advance(t, 20000);
+    assert.equal(await simulator.stop(), expected);
+  });
+}
+
+test("a turn that ends while stopping decides what is confirmed, and is the last", async (t) => {
+  const slowly = (end) => async () => {
+    await sleep(1000);
+    return end();
+  };
+  const cases = [
+    [ball(), true],
+    [fails(new Error(SECRET)), false],
+    [notDue, true], // the ball before it still counts
+  ];
+  for (const [end, expected] of cases) {
+    useClock(t);
+    let told = 0;
+    const onTurn = () => told++;
+    const { simulator, times } = build([ball(), slowly(end), ball()], { onTurn });
+    simulator.start();
+    await advance(t, 2600);
+    let answer;
+    simulator.stop().then((isConfirmed) => {
+      answer = isConfirmed;
+    });
+    await advance(t, 500);
+    assert.equal(answer, undefined);
+    await advance(t, 60000, 1000);
+    assert.equal(answer, expected);
+    assert.equal(times.length, 2);
+    assert.equal(told, 1); // only the ball before stop()
+    t.mock.timers.reset();
+  }
+});
+
 test("a whole short match, and the start of the next one", async (t) => {
   useClock(t);
   setUp();
-  const { simulator, logs, errors } = build([], { play: realPlay, check: inspect });
+  const toldAt = []; // how many balls were saved at each announcement
+  const onTurn = () => toldAt.push(db.docs.Delivery.length);
+  const { simulator, logs, errors } = build([], { play: realPlay, check: inspect, onTurn });
   simulator.start();
   await advance(t, 20 * 2525 + 100); // 10 balls for each innings
   await ends(simulator.stop());
+  // Once for each ball, and always after it was saved
+  assert.deepEqual(toldAt, Array.from({ length: 21 }, (_, i) => i + 1));
   assert.deepEqual(errors, []);
   const [first, second] = db.docs.Match;
   assert.deepEqual([first.status, first.result], ["completed", "Match tied"]);
@@ -558,6 +658,7 @@ test("KNOWN LIMIT: after a slow commit, two simulators can play balls close toge
 // ---- The server ----
 
 const SIMULATOR_FILE = require.resolve("../simulator");
+const LIVE_FILE = require.resolve("../realtime/socket");
 
 // Starts server.js with a pretend database and any free port. "createSimulator" stands in
 // for the real one. Notes signal handlers instead of adding them, and exits instead of
@@ -583,8 +684,14 @@ const startServer = async (t, setting, createSimulator) => {
     return process;
   });
   const createServer = http.createServer;
-  t.mock.method(http, "createServer", (app) => {
-    state.server = createServer(app);
+  t.mock.method(http, "createServer", (...options) => {
+    state.server = createServer(...options);
+    // server.js names only a port, so it would listen on every address of this computer.
+    // The tests must not be reachable from outside.
+    state.server.listen = function (...values) {
+      assert.deepEqual(values, ["0"]); // what server.js asked for
+      return net.Server.prototype.listen.call(this, 0, "127.0.0.1");
+    };
     return state.server;
   });
 
@@ -593,6 +700,7 @@ const startServer = async (t, setting, createSimulator) => {
   if (createSimulator) {
     require.cache[SIMULATOR_FILE] = { ...saved, exports: { createSimulator } };
   }
+  delete require.cache[LIVE_FILE];
   delete require.cache[require.resolve("../server")];
   require("../server");
   // Listening needs the operating system, so wait for its event or for an exit.
@@ -600,8 +708,10 @@ const startServer = async (t, setting, createSimulator) => {
     assert.ok(tries < 100000, "The server did not start");
     await new Promise((resolve) => setImmediate(resolve));
   }
+  if (state.server?.listening) assert.equal(state.server.address().address, "127.0.0.1");
   await settle();
   state.isLoaded = Object.hasOwn(require.cache, SIMULATOR_FILE);
+  state.isLiveLoaded = Object.hasOwn(require.cache, LIVE_FILE);
   require.cache[SIMULATOR_FILE] = saved;
   process.env.SIMULATOR_ENABLED = "false";
   t.after(() => state.server?.close());
@@ -616,7 +726,8 @@ for (const setting of [undefined, "", "false"]) {
   test(`the simulator is off, and not loaded, if the setting is ${setting}`, async (t) => {
     const state = await startServer(t, setting);
     assert.equal(await get(state), "Backend is running");
-    assert.equal(state.isLoaded, false);
+    assert.deepEqual([state.isLoaded, state.isLiveLoaded], [false, false]);
+    assert.equal(state.server.listenerCount("upgrade"), 0);
     assert.deepEqual(state.signals, { SIGINT: [], SIGTERM: [] }); // the same as before
     assert.doesNotMatch(state.logs.join(), /Simulator:/);
     assert.deepEqual([state.errors, state.exits], [[], []]);
@@ -915,7 +1026,7 @@ test("if nothing finishes, the whole shutdown takes 6 s", async (t) => {
   assert.equal(exits.length, 1);
 });
 
-test("the 6 s hold even if one step ignores its own limit", async (t) => {
+test("the 7 s hold even if one step ignores its own limit", async (t) => {
   const { exits, signal, state } = await startForShutdown(t);
   const { race } = Promise;
   let races = 0;
@@ -924,7 +1035,7 @@ test("the 6 s hold even if one step ignores its own limit", async (t) => {
     return races === 1 ? race.call(Promise, all) : forever(); // the first is for everything
   });
   signal();
-  await advance(t, 5975);
+  await advance(t, 6975);
   assert.deepEqual([exits, state.server.listening], [[], false]);
   await advance(t, 25);
   assert.deepEqual(exits, [1]);
@@ -1140,4 +1251,452 @@ test("Ctrl+C during a check that hangs ends the server at once", async (t) => {
   await until(() => exits.length > 0, "the server exits"); // the clock does not move
   assert.deepEqual([exits, errors, plays], [[0], [], []]);
   assert.doesNotMatch(logs.join(), /Simulator:/);
+});
+
+// ---- Live updates ----
+
+const upgradeRequest = (path, { method = "GET", protocol = "websocket" } = {}) =>
+  [
+    ...[`${method} ${path} HTTP/1.1`, "Host: test", "Connection: Upgrade", `Upgrade: ${protocol}`],
+    ...[`Sec-WebSocket-Key: ${Buffer.alloc(16).toString("base64")}`, "Sec-WebSocket-Version: 13"],
+    ...["", ""],
+  ].join("\r\n");
+
+test("only a WebSocket request for /ws leaves Express", async (t) => {
+  const off = await startServer(t, "false");
+  t.mock.restoreAll(); // or else the next server would also be noted as the first one
+  const on = await startServer(t, "true", () => ({ start: async () => {}, stop: async () => {} }));
+  assert.notEqual(off.server, on.server);
+  const ask = async ({ server }, request, end) => {
+    const client = openConnection(t, server.address().port, request);
+    const isOver = () => client.answer.includes(end) || client.isClosed;
+    await until(isOver, `the answer to ${request.slice(0, 20)}`);
+    assert.ok(client.answer.includes(end), client.answer);
+    return client.answer.split("\r\n")[0];
+  };
+  const requests = [
+    [upgradeRequest("/", { protocol: "h2c" }), "HTTP/1.1 200 OK", '"Backend is running"}'],
+    [upgradeRequest("/"), "HTTP/1.1 200 OK", '"Backend is running"}'],
+    [upgradeRequest("/ws/x"), "HTTP/1.1 404 Not Found", '"Route not found: GET /ws/x"}'],
+    [upgradeRequest("/ws", { protocol: "h2c" }), "HTTP/1.1 404 Not Found", "GET /ws"],
+    [upgradeRequest("/ws", { method: "POST" }), "HTTP/1.1 404 Not Found", "POST /ws"],
+    ["GET /ws HTTP/1.1\r\nHost: test\r\n\r\n", "HTTP/1.1 404 Not Found", "GET /ws"],
+  ];
+  for (const [request, status, end] of requests) {
+    // The same with and without live updates
+    for (const state of [off, on]) assert.equal(await ask(state, request, end), status);
+  }
+  const live = upgradeRequest("/ws?x=1").replace("websocket", "WebSocket");
+  assert.equal(await ask(on, live, "\r\n\r\n"), "HTTP/1.1 101 Switching Protocols");
+  assert.equal(await ask(off, live, "Route not found"), "HTTP/1.1 404 Not Found");
+});
+
+// A server with the real playTurn, simulator and live updates, and one viewer who has ball 1.
+// The first ball was played at the time 0, and the next one is played at 2525. "steps" lists
+// what happened, and "looks" when the follower looked at the database.
+//
+// If "isTold" is false, the simulator does not announce its balls. Then a ball is found only
+// by a regular look or by the last one.
+const startLive = async (t, { play = realPlay, isTold = true, disconnect } = {}) => {
+  useClock(t);
+  setUp();
+  const steps = [];
+  const looks = [];
+  let simulator;
+  const start = ({ onTurn }) => {
+    simulator = createSimulator({
+      play: async () => {
+        try {
+          return await play();
+        } finally {
+          steps.push("turn over");
+        }
+      },
+      check: inspect,
+      ...(isTold && { onTurn }),
+    });
+    return simulator;
+  };
+  const state = await startServer(t, "true", start);
+  // Leaves nothing running that could disturb the next test.
+  t.after(async () => {
+    viewer.socket?.terminate();
+    await ends(simulator.stop());
+    await settle();
+  });
+  t.mock.method(mongoose, "disconnect", async () => {
+    steps.push("disconnect");
+    await disconnect?.();
+    steps.push("closed");
+  });
+  const { findOne } = Simulation.collection;
+  Simulation.collection.findOne = (filter, options) => {
+    if (!options.session) looks.push(now()); // a turn reads in its transaction
+    return findOne(filter, options);
+  };
+  const { port } = state.server.address();
+  const viewer = { messages: [], closed: null };
+  viewer.socket = new WebSocket(`ws://127.0.0.1:${port}/ws`);
+  viewer.socket.on("error", () => {});
+  viewer.socket.on("message", (data) => viewer.messages.push(JSON.parse(data)));
+  viewer.socket.on("close", (code) => {
+    viewer.closed = code;
+  });
+  await until(() => viewer.socket.readyState === WebSocket.OPEN, "the viewer connects");
+  viewer.socket.send('{"type":"subscribe","match":"demo"}');
+  await until(() => viewer.messages.length === 1, "the viewer is subscribed");
+  assert.equal(viewer.messages[0].lastSequence, 1);
+  // The numbers of the balls that the viewer was sent
+  viewer.balls = () =>
+    viewer.messages
+      .filter(({ type }) => type === "update")
+      .flatMap(({ deliveries }) => deliveries.map(({ sequence }) => sequence));
+  viewer.leaves = async () => {
+    await until(() => viewer.closed, "the viewer's connection is closed");
+    return viewer.closed;
+  };
+  // Moves the clock until ball 2 is being played, and then starts the shutdown.
+  const signalDuringTurn = async () => {
+    await advance(t, 2550);
+    steps.length = 0;
+    looks.length = 0;
+    state.signals.SIGINT[0]();
+    await settle();
+  };
+  return { ...state, port, steps, looks, viewer, signalDuringTurn };
+};
+const SECOND = 2525; // when the turn of ball 2 begins
+
+test("a viewer gets each ball of the real simulator once and in order", async (t) => {
+  const { viewer, looks, errors, signals, exits } = await startLive(t);
+  for (let count = 1; count <= 6; count++) {
+    await advance(t, 2525);
+    assert.equal(looks.at(-1), count * 2525); // because the simulator announced it
+    await until(() => viewer.balls().length >= count, `ball ${count + 1} arrives`);
+  }
+  assert.deepEqual(viewer.balls(), [2, 3, 4, 5, 6, 7]);
+  assert.equal(viewer.messages.length, 7);
+  signals.SIGINT[0]();
+  assert.equal(await viewer.leaves(), 1001);
+  assert.equal(viewer.messages.length, 7);
+  assert.deepEqual([exits, errors], [[0], []]);
+});
+
+test("a ball confirmed during the shutdown is found by the last look and sent", async (t) => {
+  // At the end of the 5 s too
+  for (const wait of [2000, 4900]) {
+    const live = await startLive(t, { isTold: false });
+    slowNextCommit(wait);
+    await live.signalDuringTurn();
+    await advance(t, wait - 50);
+    assert.deepEqual([live.steps, live.exits, live.viewer.balls()], [[], [], []]);
+    await advance(t, 25);
+    assert.equal(await live.viewer.leaves(), 1001);
+    assert.deepEqual(live.viewer.balls(), [2]);
+    assert.deepEqual(live.steps, ["turn over", "disconnect", "closed"]);
+    assert.equal(live.looks.at(-1), SECOND + wait); // right after the turn
+    assert.deepEqual([live.exits, live.errors], [[0], []]);
+    t.mock.timers.reset();
+    t.mock.restoreAll();
+  }
+});
+
+test("a ball that is just being read when the shutdown begins is not sent twice", async (t) => {
+  let turns = 0;
+  let release;
+  const play = async () => {
+    const turn = await realPlay();
+    turns++;
+    if (turns === 2) release = holdMatchReads(); // so the announced look cannot end yet
+    return turn;
+  };
+  const { viewer, looks, signalDuringTurn, exits } = await startLive(t, { play });
+  await signalDuringTurn();
+  assert.deepEqual([turns, viewer.balls()], [2, []]);
+  release();
+  await advance(t, 100);
+  assert.equal(looks.length, 1); // the last one, after the announced one
+  assert.equal(await viewer.leaves(), 1001);
+  assert.deepEqual(viewer.balls(), [2]);
+  assert.deepEqual(exits, [0]);
+});
+
+// Each of these turns fails. In the last three, a ball was saved all the same, so a last look
+// would find it.
+const savedThen = (error) => async () => {
+  await realPlay();
+  throw error;
+};
+const FAILURES = {
+  "that surely saved nothing": [
+    async () => {
+      const { insertOne } = Delivery.collection;
+      Delivery.collection.insertOne = async () => {
+        throw new Error(SECRET);
+      };
+      try {
+        return await realPlay();
+      } finally {
+        Delivery.collection.insertOne = insertOne;
+      }
+    },
+    1,
+  ],
+  "with an unknown commit result": [savedThen(unknownResult()), 2],
+  "with an error that says nothing about the commit": [savedThen(new Error(SECRET)), 2],
+  "that needs a person": [savedThen(new SimulatorError("The scores are damaged")), 2],
+};
+for (const [name, [fail, balls]] of Object.entries(FAILURES)) {
+  test(`after a failed turn ${name}, there is no last look`, async (t) => {
+    let turns = 0;
+    const play = async () => {
+      turns++;
+      if (turns === 1) return realPlay();
+      await sleep(1000);
+      return fail();
+    };
+    const live = await startLive(t, { play });
+    await live.signalDuringTurn();
+    await advance(t, 1000);
+    assert.equal(await live.viewer.leaves(), 1001);
+    assert.equal(db.docs.Delivery.length, balls);
+    assert.deepEqual([live.looks, live.viewer.balls()], [[], []]);
+    assert.deepEqual(live.steps, ["turn over", "disconnect", "closed"]);
+    assert.deepEqual([live.exits, turns], [[0], 2]);
+    assert.equal(live.errors.length, 1); // the failure is reported, as always
+    assert.doesNotMatch(live.errors.join(), NO_SECRETS);
+  });
+}
+
+test("a failed turn before the shutdown rules out the last look too", async (t) => {
+  let turns = 0;
+  const play = async () => {
+    turns++;
+    if (turns === 2) return savedThen(new Error(SECRET))();
+    return turns === 1 ? realPlay() : null;
+  };
+  const { signals, looks, viewer, exits } = await startLive(t, { play });
+  await advance(t, 3650); // ball 2 at 2525 failed, and then one turn was not due
+  assert.equal(turns, 3);
+  looks.length = 0;
+  signals.SIGINT[0]();
+  assert.equal(await viewer.leaves(), 1001);
+  assert.deepEqual([looks, viewer.balls(), exits], [[], [], [0]]);
+});
+
+// The next commit reaches MongoDB, but its answer is lost, and it is carried out only when
+// the test says so.
+const loseNextCommit = () => {
+  const held = {};
+  const { startSession } = mongoose.connection;
+  mongoose.connection.startSession = async () => {
+    mongoose.connection.startSession = startSession;
+    const session = await startSession();
+    session.commitTransaction = async () => {
+      const transaction = session.fake;
+      held.land = () => transaction.finish(true);
+      session.transaction.transition("TRANSACTION_COMMITTED"); // so it is not undone
+      throw unknownResult();
+    };
+    return session;
+  };
+  return held;
+};
+
+test("a ball that is saved only after a lost answer is not claimed, but is in REST", async (t) => {
+  const live = await startLive(t);
+  const held = loseNextCommit();
+  await live.signalDuringTurn();
+  assert.equal(await live.viewer.leaves(), 1001);
+  assert.deepEqual([live.looks, live.viewer.balls(), live.exits], [[], [], [0]]);
+  assert.equal(db.docs.Delivery.length, 1);
+  held.land();
+  assert.equal(db.docs.Delivery.length, 2);
+  await advance(t, 5000);
+  assert.equal(live.viewer.messages.length, 1);
+  const time = now() + START + 60000;
+  t.mock.timers.reset();
+  t.mock.restoreAll();
+
+  // The viewer comes back and asks for what is after ball 1.
+  const next = await startServer(t, "false");
+  const { matchId } = live.viewer.messages[0];
+  const address = `http://127.0.0.1:${next.server.address().port}/api/matches/${matchId}`;
+  const read = async (path) => (await fetch(`${address}${path}`)).json();
+  const { deliveries, lastSequence } = await read("/deliveries?after=1");
+  assert.deepEqual([deliveries.map(({ sequence }) => sequence), lastSequence], [[2], 2]);
+  assert.equal((await read("/commentary?after=1")).commentary[0].sequence, 2);
+  assert.equal((await read("/score")).lastSequence, 2);
+  // The match goes on after it, and does not play it again.
+  assert.equal((await playTurn({ clock: () => time, random: CAUGHT })).sequence, 3);
+  checkBalls();
+});
+
+test("a turn that is still open after 5 s is not waited for, and never announced", async (t) => {
+  const disconnect = () => sleep(900);
+  const live = await startLive(t, { disconnect });
+  const { steps, looks, viewer, exits, errors, signalDuringTurn } = live;
+  slowNextCommit(5500); // so it ends while the server is already closing
+  await signalDuringTurn();
+  await advance(t, 4975);
+  assert.deepEqual([steps, exits], [[], []]);
+  await advance(t, 25);
+  assert.deepEqual(steps, ["disconnect"]);
+  assert.equal(await viewer.leaves(), 1001);
+  await advance(t, 875);
+  assert.deepEqual([steps, exits], [["disconnect", "turn over"], []]);
+  assert.equal(db.docs.Delivery.length, 2); // complete, but later
+  await advance(t, 25);
+  assert.deepEqual(exits, [1]); // after 5.9 s
+  // No look at the end of the 5 s, and no regular one after it
+  assert.ok(looks.every((time) => time < 2550 + 5000), String(looks));
+  assert.deepEqual(viewer.balls(), []);
+  assert.deepEqual(errors, ["Server stopped before everything had finished"]);
+  await advance(t, 60000, 1000);
+  assert.equal(viewer.messages.length, 1);
+  assert.equal(db.docs.Delivery.length, 2); // no new turn
+  checkBalls();
+});
+
+// The follower's reads in its transaction wait until the test says so.
+const holdMatchReads = () => {
+  let release;
+  const held = new Promise((resolve) => {
+    release = resolve;
+  });
+  const { findOne } = Match.collection;
+  Match.collection.findOne = async (...args) => {
+    await held;
+    return findOne(...args);
+  };
+  return release;
+};
+
+test("a last look that hangs is given up after 0.8 s, and sends nothing later", async (t) => {
+  const disconnect = () => sleep(500);
+  const live = await startLive(t, { isTold: false, disconnect });
+  const { steps, viewer, exits, errors, signalDuringTurn } = live;
+  slowNextCommit(1000);
+  await signalDuringTurn();
+  const release = holdMatchReads();
+  await advance(t, 975); // the turn is over
+  assert.deepEqual(steps, ["turn over"]);
+  await advance(t, 775);
+  assert.deepEqual([steps, viewer.closed], [["turn over"], null]);
+  await advance(t, 25);
+  assert.deepEqual(steps, ["turn over", "disconnect"]);
+  release();
+  assert.equal(await viewer.leaves(), 1001);
+  await advance(t, 500);
+  assert.deepEqual([exits, errors], [[0], []]); // the ball is saved, so this is no failure
+  assert.equal(viewer.messages.length, 1);
+});
+
+test("if everything hangs after a late turn, the server ends within 7 s", async (t) => {
+  const live = await startLive(t, { isTold: false, disconnect: forever });
+  const { port, steps, viewer, exits, signalDuringTurn } = live;
+  t.mock.method(Team, "find", () => ({ sort: forever }));
+  openConnection(t, port, GET_TEAMS);
+  const rude = openConnection(t, port, upgradeRequest("/ws")); // never answers the closing
+  await until(() => /101 Switching/.test(rude.answer), "the connection is accepted");
+  slowNextCommit(4975);
+  await signalDuringTurn();
+  const release = holdMatchReads();
+  t.after(release);
+  await advance(t, 4950); // the turn is over
+  assert.deepEqual(steps, ["turn over"]);
+  await advance(t, 775);
+  assert.deepEqual(steps, ["turn over"]);
+  await advance(t, 25);
+  assert.deepEqual(steps, ["turn over", "disconnect"]);
+  await advance(t, 975);
+  assert.deepEqual(exits, []);
+  await advance(t, 25); // 4.95 + 0.8 + 1 s
+  assert.deepEqual(exits, [1]);
+  assert.deepEqual(viewer.balls(), []);
+});
+
+test("a viewer who does not close delays the end by 0.8 s, and is no failure", async (t) => {
+  const { exits, errors, signal, state } = await startForShutdown(t);
+  const rude = openConnection(t, state.server.address().port, upgradeRequest("/ws"));
+  await until(() => /101 Switching/.test(rude.answer), "the connection is accepted");
+  signal();
+  await advance(t, 775);
+  assert.deepEqual([exits, rude.isClosed], [[], false]);
+  await advance(t, 25);
+  await until(() => rude.isClosed, "the viewer is cut off");
+  assert.deepEqual([exits, errors], [[0], []]);
+});
+
+test("nobody can connect during a shutdown, not even over an open connection", async (t) => {
+  // While a request is open, the server does not cut off half a request either.
+  const { exits, signal, port, waiting } = await startWithRequests(t, 1);
+  const text = upgradeRequest("/ws");
+  const slow = openConnection(t, port, text.slice(0, 30));
+  await until(() => slow.isConnected, "the slow client connects");
+  await settle();
+  signal();
+  await advance(t, 100);
+  slow.socket.write(text.slice(30));
+  await until(() => slow.answer.includes("\r\n\r\n"), "an answer");
+  assert.match(slow.answer, /^HTTP\/1\.1 503 /);
+  await until(() => slow.isClosed, "the connection closes");
+  assert.deepEqual(exits, []);
+  waiting[0].resolve([]);
+  await until(() => exits.length > 0, "the server exits");
+  assert.deepEqual(exits, [0]);
+});
+
+// A request for the list of teams, which is answered only when the test says so.
+const openRequest = async (t, port) => {
+  const request = {};
+  const sort = () =>
+    new Promise((resolve) => {
+      request.answer = resolve;
+    });
+  const { find } = Team;
+  t.mock.method(Team, "find", function (...filter) {
+    // Only the request asks for all teams. The follower asks for the two of the match.
+    return filter.length === 0 ? { sort } : find.apply(this, filter);
+  });
+  request.client = openConnection(t, port, GET_TEAMS);
+  await until(() => request.answer, "the request arrives");
+  return request;
+};
+
+test("after a failed turn, the follower stops at once, even if a request goes on", async (t) => {
+  let turns = 0;
+  const play = async () => {
+    turns++;
+    if (turns === 1) return realPlay();
+    await sleep(1000);
+    return savedThen(new Error(SECRET))();
+  };
+  const live = await startLive(t, { play });
+  const { port, steps, looks, viewer, exits, signalDuringTurn } = live;
+  const { answer } = await openRequest(t, port);
+  await signalDuringTurn();
+  await advance(t, 4500);
+  // Regular looks were due at 4 s and later, and would have found the ball.
+  assert.deepEqual([steps, looks, viewer.closed], [["turn over"], [], null]);
+  answer([]);
+  assert.equal(await viewer.leaves(), 1001);
+  assert.deepEqual([viewer.balls(), exits], [[], [0]]);
+});
+
+test("requests are still answered while the last ball is sent", async (t) => {
+  const live = await startLive(t, { isTold: false });
+  const { port, steps, viewer, exits, signalDuringTurn } = live;
+  const { answer, client } = await openRequest(t, port);
+  slowNextCommit(1000);
+  await signalDuringTurn();
+  await advance(t, 2000);
+  await until(() => viewer.balls().length === 1, "the viewer gets the ball");
+  assert.deepEqual([steps, viewer.closed], [["turn over"], null]); // the request goes on
+  answer([]);
+  await until(() => client.isClosed, "the request is answered");
+  assert.match(client.answer, OK);
+  assert.equal(await viewer.leaves(), 1001);
+  await until(() => exits.length > 0, "the server exits");
+  assert.deepEqual(exits, [0]);
 });

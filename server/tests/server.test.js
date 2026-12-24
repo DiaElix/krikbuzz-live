@@ -9,6 +9,17 @@ const Team = require("../models/Team");
 
 const PORT = "5987"; // not 5000, so a running dev server does not clash
 
+// server.js names only a port, so it would listen on every address of this computer. The
+// tests must not be reachable from outside. Tests that replace "listen" are not affected.
+const LOCAL = "127.0.0.1";
+const started = []; // every server that was told to listen
+const { listen } = net.Server.prototype;
+net.Server.prototype.listen = function (...values) {
+  assert.equal(values.length, 1); // only the port, as server.js does it
+  started.push(this);
+  return listen.call(this, values[0], LOCAL);
+};
+
 // Tries until the server is listening, for up to 5 seconds.
 const fetchWhenReady = async (url) => {
   for (let attempt = 0; ; attempt++) {
@@ -40,6 +51,7 @@ test("db name is opt-in; server starts and answers", async () => {
   const response = await fetchWhenReady(`http://127.0.0.1:${PORT}/`);
   assert.equal(response.status, 200);
   assert.equal((await response.json()).status, "Backend is running");
+  assert.deepEqual(started.map((server) => server.address().address), [LOCAL]);
 
   // Unknown addresses reach notFound and errorHandler in the real app.
   const missing = await fetch(`http://127.0.0.1:${PORT}/nope`);
@@ -99,6 +111,7 @@ const RUNNING = /server running/;
 test("a port that is already in use stops the server with a clear error", async (t) => {
   const other = net.createServer().listen(0); // 0 = any free port
   await once(other, "listening");
+  assert.equal(other.address().address, LOCAL);
   t.after(() => other.close());
 
   process.env.PORT = String(other.address().port);

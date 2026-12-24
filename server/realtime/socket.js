@@ -44,6 +44,10 @@ const LIMITS = {
   pingEvery: 30000,
   waitingBytes: 64 * 1024, // not yet sent to a viewer who is too slow
   closeWithin: 1000,
+  // While the server shuts down. See server.js.
+  readWithin: 800, // the last look at the database
+  sendWithin: 200, // what it found
+  leaveWithin: 800, // then viewers who do not close are cut off
 };
 
 // Codes from the WebSocket standard
@@ -54,6 +58,24 @@ const TRY_LATER = 1013;
 
 const FIELDS = ["type", "match", "matchId", "after"];
 const MATCH_ID = /^[0-9a-f]{24}$/i;
+
+// Whether Node.js should hand a request over to handleUpgrade. Every other request must stay
+// with Express, also if it asks for another protocol, as "curl --http2" does.
+const isLiveRequest = ({ method, url, headers }) =>
+  method === "GET" &&
+  headers.upgrade?.toLowerCase() === "websocket" &&
+  url.split("?")[0] === PATH;
+
+// Returns whether the promise ended in time. The work itself goes on.
+const inTime = (promise, wait) =>
+  new Promise((resolve) => {
+    const timer = setTimeout(() => resolve(false), wait);
+    const end = () => {
+      clearTimeout(timer);
+      resolve(true);
+    };
+    promise.then(end, end);
+  });
 
 // Returns the message, or null if it is not exactly as described above.
 const readMessage = (data) => {
@@ -95,7 +117,10 @@ const createLiveUpdates = ({ limits, follow = createFollower, logError } = {}) =
   const states = new WeakMap(); // connection -> what we know about it
   const interested = new Set(); // asked for the match, and perhaps still wait for the start
   const viewers = new Set(); // get every update
+  const unsent = new Set(); // one entry for each message the system has not accepted yet
+  let onAllSent = () => {};
   let isClosing = false;
+  let areClosed; // the promise that all connections are closed
 
   const send = (socket, text) => {
     if (socket.readyState !== WebSocket.OPEN) return;
@@ -103,14 +128,25 @@ const createLiveUpdates = ({ limits, follow = createFollower, logError } = {}) =
     if (socket.bufferedAmount > most.waitingBytes) return socket.terminate();
     // One lost viewer must not keep the others waiting. It comes back, says which ball it
     // has, and loads the rest with REST.
+    const entry = {};
+    unsent.add(entry);
+    const end = (isLost) => {
+      if (isLost) socket.terminate();
+      unsent.delete(entry);
+      if (unsent.size === 0) onAllSent();
+    };
     try {
-      socket.send(text, (error) => {
-        if (error) socket.terminate();
-      });
+      socket.send(text, (error) => end(Boolean(error)));
     } catch {
-      socket.terminate();
+      end(true);
     }
   };
+  // Accepted by the system. That does not mean that the viewer has got it.
+  const allSent = () =>
+    new Promise((resolve) => {
+      onAllSent = resolve;
+      if (unsent.size === 0) resolve();
+    });
   const follower = follow({
     onEvent: (event) => {
       const text = JSON.stringify(event); // once for all viewers
@@ -139,8 +175,9 @@ const createLiveUpdates = ({ limits, follow = createFollower, logError } = {}) =
     const state = states.get(socket);
     clearTimeout(state.timer);
     interested.add(socket);
-    if (!(await startsInTime(state))) return refuse(socket, "unavailable", TRY_LATER);
+    const isStarted = await startsInTime(state);
     if (isClosing || socket.readyState !== WebSocket.OPEN) return;
+    if (!isStarted) return refuse(socket, "unavailable", TRY_LATER);
     // Nothing can happen between these steps, so no ball is missing and none comes twice.
     const position = follower.position();
     const missed = missedBy(message, position);
@@ -174,6 +211,7 @@ const createLiveUpdates = ({ limits, follow = createFollower, logError } = {}) =
       const message = readMessage(data);
       if (!message) return refuse(socket, "invalid_message");
       if (interested.has(socket)) return refuse(socket, "already_subscribed");
+      if (isClosing) return; // close() ends this connection soon
       subscribe(socket, message);
     });
     for (const event of ["ping", "pong"]) {
@@ -216,27 +254,57 @@ const createLiveUpdates = ({ limits, follow = createFollower, logError } = {}) =
     socket.end([...lines, "Content-Length: 0", "", ""].join("\r\n"));
   };
 
+  const refuseNew = () => {
+    if (isClosing) return;
+    isClosing = true;
+    areClosed = new Promise((resolve) => sockets.close(resolve));
+  };
+
   return {
     // For the "upgrade" event of an HTTP server.
     handleUpgrade: (req, socket, head) => {
       socket.on("error", () => {});
       if (req.url.split("?")[0] !== PATH) return answer(socket, 404);
       if (sockets.clients.size >= most.connections) return answer(socket, 503);
-      // After close(), "ws" also answers with 503.
+      // After refuseNew(), "ws" also answers with 503.
       sockets.handleUpgrade(req, socket, head, (viewer) => sockets.emit("connection", viewer));
     },
     // Call this after a ball was saved. Without it, viewers get the ball a little later.
     wake: () => follower.wake(),
-    // Accepts nobody more, and closes every connection. The promise ends when all of them
-    // are closed and no database work is left.
+    // The steps of a shutdown, in this order. Viewers who are there still get updates after
+    // the first one.
+    //
+    // 1. Accepts no more connections and subscriptions.
+    refuseNew,
+    // 2. Either finish() or abandon(). finish() looks for new balls one last time and sends
+    // them. After it, nothing is read or sent any more, even if the time was too short.
+    //
+    // Call it only if no ball is being saved, and the last one is certainly saved. Otherwise
+    // a ball could be saved after the last look, and nobody would notice.
+    finish: async () => {
+      const isRead = await inTime(follower.finish(), most.readWithin);
+      follower.stop();
+      if (isRead) await inTime(allSent(), most.sendWithin);
+    },
+    // Reads and sends nothing more, at once. Viewers find the rest with REST.
+    abandon: () => {
+      follower.stop();
+    },
+    // 3. Closes every connection. The promise ends when all of them are closed and no
+    // database work is left.
     close: async () => {
-      isClosing = true;
+      refuseNew();
       clearInterval(heartbeat);
-      const areClosed = new Promise((resolve) => sockets.close(resolve));
+      const isIdle = follower.stop();
       for (const socket of sockets.clients) socket.close(GOING_AWAY, "server_closing");
-      await Promise.all([areClosed, follower.stop()]);
+      const timer = setTimeout(() => {
+        for (const socket of sockets.clients) socket.terminate();
+      }, most.leaveWithin);
+      await areClosed;
+      clearTimeout(timer);
+      await isIdle;
     },
   };
 };
 
-module.exports = { createLiveUpdates };
+module.exports = { createLiveUpdates, isLiveRequest };
