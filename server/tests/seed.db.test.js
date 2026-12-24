@@ -1,6 +1,7 @@
 // Runs the seed script against a real MongoDB on this computer. Skipped unless
 // TEST_MONGODB_URI is set, and it refuses any address that is not local.
 const { newId } = require("./setup");
+const { getTestMongoUri } = require("./localMongo");
 const test = require("node:test");
 const assert = require("node:assert");
 const os = require("node:os");
@@ -8,14 +9,13 @@ const path = require("node:path");
 const { execFile } = require("node:child_process");
 const { MongoClient } = require("mongoose").mongo;
 
-const uri = process.env.TEST_MONGODB_URI;
+const uri = getTestMongoUri(); // stops here if the address is not local
 const skip = uri ? false : "set TEST_MONGODB_URI to a local MongoDB to run";
 const script = path.join(__dirname, "../seed/seedData.js");
 
 let client;
 test.before(async () => {
   if (skip) return;
-  assert.match(uri, /^mongodb:\/\/(127\.0\.0\.1|localhost)[:/]/, "Local only");
   client = await new MongoClient(uri).connect();
 });
 test.after(() => client?.close());
