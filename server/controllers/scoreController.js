@@ -8,8 +8,12 @@ const Player = require("../models/Player");
 const Simulation = require("../models/Simulation");
 const { publicMatch, TEAMS } = require("./matchController");
 
-// These functions only read. The simulator saves a new ball every few seconds, so they
-// load just the fields they send, and never all the deliveries or commentary of a match.
+// These functions only read. Those that take a "session" are also used by the live updates
+// (realtime/follower.js), which read everything as it was at one moment. The REST API
+// gives no session.
+//
+// The simulator saves a new ball every few seconds, so they load just the fields they
+// send, and never all the deliveries or commentary of a match.
 const MATCH_FIELDS = [
   ...["team1", "team2", "format", "venue", "startTime", "status", "tossWinner"],
   ...["tossDecision", "currentInnings", "result", "isSimulated", "deliveryCount"],
@@ -120,7 +124,7 @@ const findCurrent = ({ currentInnings }, allInnings) => {
 
 // Who is playing in the current innings. The bowler is null between overs, and one batter
 // is null after the last wicket.
-const loadCurrent = async (match, allInnings) => {
+const loadCurrent = async (match, allInnings, session) => {
   const current = findCurrent(match, allInnings);
   if (!current) return null;
 
@@ -129,7 +133,9 @@ const loadCurrent = async (match, allInnings) => {
   );
   const ids = [striker, nonStriker, bowler].filter(Boolean);
   const players =
-    ids.length > 0 ? await Player.find({ _id: { $in: ids } }).select("name").lean() : [];
+    ids.length > 0
+      ? await Player.find({ _id: { $in: ids } }).select("name").session(session).lean()
+      : [];
   const names = new Map(players.map(({ _id, name }) => [String(_id), name]));
   const withName = (id) => id && { _id: id, name: names.get(String(id)) ?? null };
 
@@ -143,6 +149,13 @@ const loadCurrent = async (match, allInnings) => {
   };
 };
 
+// Saved data that is damaged or incomplete. The user gets a general 500, because a page
+// with a gap would look complete. "isDamage" tells it from a lost connection, for example.
+const damage = (message) => Object.assign(new Error(message), { isDamage: true });
+const stopIf = (isWrong, message) => {
+  if (isWrong) throw damage(message);
+};
+
 // The sequence of the last ball. The simulator adds 1 to deliveryCount in the same
 // transaction that saves a ball, and uses the new count as that ball's sequence.
 //
@@ -152,7 +165,7 @@ const loadCurrent = async (match, allInnings) => {
 const lastSequenceOf = ({ deliveryCount, isDemo }) => {
   if (deliveryCount === undefined && !isDemo) return 0;
   if (!Number.isInteger(deliveryCount) || deliveryCount < 0) {
-    throw new Error("The match's deliveryCount is damaged"); // the user gets a general 500
+    throw damage("The match's deliveryCount is damaged");
   }
   return deliveryCount;
 };
@@ -174,26 +187,42 @@ const getDemoMatch = async (req, res) => {
 // The match must be read before its innings. If a ball is saved in between, the score is
 // newer than lastSequence, and the next request puts that right. The other way round, an
 // old score would come with a new lastSequence, and nobody would know to ask again.
-const getScore = async (req, res) => {
+//
+// In a session, everything belongs to the same moment, so this cannot happen.
+const loadScore = async (id, session) => {
   // Mongoose rejects a malformed ID here, and errorHandler sends a 400.
-  const stored = await Match.findById(req.params.id)
+  const stored = await Match.findById(id)
     .select([...MATCH_FIELDS, "isDemo"])
+    .session(session)
     .lean();
   if (!stored) throw new AppError(404, "Match not found");
   const lastSequence = lastSequenceOf(stored);
   // From here on it is a normal match again, with defaults for older records.
-  const match = await Match.hydrate(stored).populate(TEAMS);
+  const match = Match.hydrate(stored);
+  if (session) {
+    // MongoDB does not support parallel steps in one transaction.
+    for (const path of TEAMS.path.split(" ")) {
+      await match.populate({ ...TEAMS, path, options: { session } });
+    }
+  } else {
+    await match.populate(TEAMS);
+  }
 
   const allInnings = await Innings.find({ match: match._id })
     .select(INNINGS_FIELDS)
     .sort({ inningsNumber: 1 })
+    .session(session)
     .lean();
-  res.json({
+  return {
     match: publicMatch(match),
     innings: allInnings.map(publicInnings),
-    current: await loadCurrent(match, allInnings),
+    current: await loadCurrent(match, allInnings, session),
     lastSequence,
-  });
+  };
+};
+
+const getScore = async (req, res) => {
+  res.json(await loadScore(req.params.id));
 };
 
 // ---- Pages of deliveries and commentary ----
@@ -223,18 +252,13 @@ const readPageQuery = (query, cursors) => {
 };
 
 // What a page needs to know about its match.
-const findCount = (id) => Match.findById(id).select(["deliveryCount", "isDemo"]).lean();
-const loadCount = async (id) => {
+const findCount = (id, session) =>
+  Match.findById(id).select(["deliveryCount", "isDemo"]).session(session).lean();
+const loadCount = async (id, session) => {
   // Mongoose rejects a malformed ID here, and errorHandler sends a 400.
-  const stored = await findCount(id);
+  const stored = await findCount(id, session);
   if (!stored) throw new AppError(404, "Match not found");
   return { _id: stored._id, isDemo: stored.isDemo, last: lastSequenceOf(stored) };
-};
-
-// Something is wrong with the saved history. The user gets a general 500, because a page
-// with a gap would look complete.
-const stopIf = (isWrong, message) => {
-  if (isWrong) throw new Error(message);
 };
 
 // Loads what belongs to the balls numbered "from" to "to". The match's count was read
@@ -243,7 +267,7 @@ const stopIf = (isWrong, message) => {
 //
 // On the last page, the search has no upper end. So it also finds records after the last
 // ball. Either a ball was saved since the count was read, or the count is wrong.
-const loadPage = async (Model, match, { from, to }, perBall, fields) => {
+const loadPage = async (Model, match, { from, to }, perBall, fields, session) => {
   const most = Math.max(to - from + 1, 0) * perBall;
   const found = await Model.find({
     match: match._id,
@@ -252,6 +276,7 @@ const loadPage = async (Model, match, { from, to }, perBall, fields) => {
     .select(fields)
     .sort({ sequence: 1, _id: 1 })
     .limit(most + 1)
+    .session(session)
     .lean();
   const isDamaged = found.some(({ sequence }) => !Number.isInteger(sequence));
   stopIf(isDamaged, "A saved sequence is not a whole number");
@@ -262,13 +287,13 @@ const loadPage = async (Model, match, { from, to }, perBall, fields) => {
   const isTooMany = [...counts.values()].some((count) => count > perBall);
   stopIf(isTooMany, "A ball has too many records");
   if (found.length > page.length) {
-    const now = await findCount(match._id);
+    const now = await findCount(match._id, session);
     const isNewBall = now && found.at(-1).sequence <= lastSequenceOf(now);
     stopIf(!isNewBall, "There are records after the last ball");
   }
   // Records from before balls were numbered cannot be found by number.
   if (match.last === 0) {
-    const all = await Model.countDocuments({ match: match._id });
+    const all = await Model.countDocuments({ match: match._id }).session(session);
     stopIf(all !== page.length, "A match without balls has other records");
   }
   return page;
@@ -281,19 +306,23 @@ const stopIfMissing = (page, { from, to }) => {
   }
 };
 
+// The balls numbered "from" to "to", or an error if any of them is missing or repeated.
+const loadDeliveries = async (match, range, session) => {
+  const fields = ["-_id", ...DELIVERY_FIELDS];
+  const deliveries = await loadPage(Delivery, match, range, 1, fields, session);
+  // loadPage allows one record for each ball, so no ball is missing and none is there twice.
+  stopIfMissing(deliveries, range);
+  return deliveries.map(publicDelivery);
+};
+
 // The balls after ?after=, oldest first. Send "nextAfter" as "after" to go on.
 const getDeliveries = async (req, res) => {
   const { limit, after = 0 } = readPageQuery(req.query, { after: 0 });
   const match = await loadCount(req.params.id);
   const start = Math.min(after, match.last);
   const range = { from: start + 1, to: Math.min(start + limit, match.last) };
-
-  const fields = ["-_id", ...DELIVERY_FIELDS];
-  const deliveries = await loadPage(Delivery, match, range, 1, fields);
-  // loadPage allows one record for each ball, so no ball is missing and none is there twice.
-  stopIfMissing(deliveries, range);
   res.json({
-    deliveries: deliveries.map(publicDelivery),
+    deliveries: await loadDeliveries(match, range),
     limit,
     lastSequence: match.last,
     nextAfter: range.to,
@@ -313,6 +342,22 @@ const isBallText = ({ eventType, text }) =>
   choiceIn(Commentary)("eventType", eventType) !== null &&
   !SUMMARIES.includes(eventType);
 
+// The texts of the balls numbered "from" to "to", or an error if a ball has none.
+const loadCommentary = async (match, range, session) => {
+  const { from, to } = range;
+  const fields = COMMENTARY_FIELDS;
+  const commentary = await loadPage(Commentary, match, range, MAX_TEXTS, fields, session);
+  // Every ball needs a good text of its own. Then other entries may be damaged, and their
+  // damaged values are sent as null. Only the simulator always writes about the toss.
+  const ballTexts = commentary.filter(isBallText);
+  stopIfMissing(ballTexts, { from: Math.max(from, match.isDemo ? 0 : 1), to });
+  const texts = commentary
+    .filter(({ text }) => textOf(text) !== null)
+    .map(({ sequence, eventType, text }) => JSON.stringify([sequence, eventType, text]));
+  stopIf(new Set(texts).size !== texts.length, "A text was saved twice");
+  return commentary.map(publicCommentary);
+};
+
 // "limit" counts balls and not texts, so the texts of one ball always stay together. The
 // text about the toss has the number 0, and counts as one more ball.
 const commentaryRange = ({ limit, after, before }, last) => {
@@ -330,18 +375,8 @@ const getCommentary = async (req, res) => {
   const query = readPageQuery(req.query, { after: 0, before: 1 });
   const match = await loadCount(req.params.id);
   const range = commentaryRange(query, match.last);
-
-  const commentary = await loadPage(Commentary, match, range, MAX_TEXTS, COMMENTARY_FIELDS);
-  // Every ball needs a good text of its own. Then other entries may be damaged, and their
-  // damaged values are sent as null. Only the simulator always writes about the toss.
-  const ballTexts = commentary.filter(isBallText);
-  stopIfMissing(ballTexts, { ...range, from: Math.max(range.from, match.isDemo ? 0 : 1) });
-  const texts = commentary
-    .filter(({ text }) => textOf(text) !== null)
-    .map(({ sequence, eventType, text }) => JSON.stringify([sequence, eventType, text]));
-  stopIf(new Set(texts).size !== texts.length, "A text was saved twice");
   res.json({
-    commentary: commentary.map(publicCommentary),
+    commentary: await loadCommentary(match, range),
     limit: query.limit,
     lastSequence: match.last,
     nextAfter: range.to,
@@ -349,4 +384,16 @@ const getCommentary = async (req, res) => {
   });
 };
 
-module.exports = { getDemoMatch, getScore, getDeliveries, getCommentary };
+module.exports = {
+  getDemoMatch,
+  getScore,
+  getDeliveries,
+  getCommentary,
+  // For the live updates:
+  loadCount,
+  loadScore,
+  loadDeliveries,
+  loadCommentary,
+  damage,
+  MAX_SEQUENCE,
+};
