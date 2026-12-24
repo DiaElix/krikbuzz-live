@@ -200,6 +200,8 @@ test("GET /api/matches rejects bad queries without a database query", async () =
     ["?limit=0", { limit }],
     ["?limit=101", { limit }],
     ["?limit=ten", { limit }],
+    ["?limit=1&limit=2", { limit }],
+    ["?limit=5&limit=5", { limit }],
     ["?status=x&page=x&limit=x", { status, page, limit }],
   ];
   for (const [query, errors] of cases) {

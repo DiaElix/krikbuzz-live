@@ -35,6 +35,14 @@ const userSchema = new mongoose.Schema(
       },
       select: false, // left out of queries unless asked for with .select("+password")
     },
+
+    // Records saved before this field existed count as "user". Only the
+    // make-admin command sets "admin"; registration ignores a submitted role.
+    role: {
+      type: String,
+      enum: ["user", "admin"],
+      default: "user",
+    },
   },
   {
     timestamps: true,

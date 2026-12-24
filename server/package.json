@@ -6,6 +6,7 @@
   "scripts": {
      "start": "node server.js",
      "dev": "nodemon server.js",
+     "make-admin": "node scripts/makeAdmin.js",
      "test": "node --test --test-force-exit \"tests/*.test.js\""
   },
   "keywords": [],

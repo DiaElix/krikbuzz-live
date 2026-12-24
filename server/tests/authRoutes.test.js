@@ -105,7 +105,7 @@ test("registering ignores fields that were not asked for", async () => {
   const [status, body] = await post("/register", { ...ASHA, ...extras });
   assert.equal(status, 201);
   assert.notEqual(body.user._id, extras._id);
-  assert.ok(!("role" in users[0]));
+  assert.equal(users[0].role, "user");
   assert.notEqual(users[0].createdAt.getFullYear(), 2000);
 });
 

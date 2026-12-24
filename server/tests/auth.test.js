@@ -151,7 +151,7 @@ test("validation errors never repeat submitted values", async () => {
 });
 
 test("requireAuth loads the user without asking for the password", async () => {
-  const expected = [200, { ...user, _id: String(user._id) }];
+  const expected = [200, { ...user, _id: String(user._id), role: "user" }];
   const token = createToken(user._id);
   assert.deepEqual(await getPrivate(`Bearer ${token}`), expected);
   assert.deepEqual(await getPrivate(`bearer ${token}`), expected);
