@@ -1,8 +1,10 @@
 require("./setup");
 const test = require("node:test");
 const assert = require("node:assert");
+const express = require("express");
 const mongoose = require("mongoose");
 const User = require("../models/User");
+const Team = require("../models/Team");
 
 const PORT = "5987"; // not 5000, so a running dev server does not clash
 
@@ -31,16 +33,12 @@ test("db name is opt-in; server starts and answers", async () => {
   await connectDB();
   assert.deepEqual(options, [{}, { dbName: "krikbuzz" }]);
 
-  let indexReady = false;
-  User.init = async () => {
-    indexReady = true;
-  };
+  for (const Model of [User, Team]) Model.init = async () => {};
   process.env.PORT = PORT;
   require("../server");
   const response = await fetchWhenReady(`http://127.0.0.1:${PORT}/`);
   assert.equal(response.status, 200);
   assert.equal((await response.json()).status, "Backend is running");
-  assert.ok(indexReady); // the server waited for the unique email index
 
   // Unknown addresses reach notFound and errorHandler in the real app.
   const missing = await fetch(`http://127.0.0.1:${PORT}/nope`);
@@ -58,6 +56,8 @@ test("db name is opt-in; server starts and answers", async () => {
     assert.equal(bad.status, 400);
     assert.equal((await bad.json()).message, "Invalid ID");
   }
+  const create = await fetch(`http://127.0.0.1:${PORT}/api/teams`, { method: "POST" });
+  assert.equal(create.status, 401);
 
   assert.deepEqual(mongoose.modelNames().sort(), [
     "Commentary",
@@ -69,3 +69,31 @@ test("db name is opt-in; server starts and answers", async () => {
     "User",
   ]);
 });
+
+// Holds back one index at a time while the other is ready at once. No timers are
+// needed: with these stand-ins, startup never waits for anything outside this
+// process, so by the next setImmediate it has gone as far as it can.
+for (const [slow, ready] of [[User, Team], [Team, User]]) {
+  test(`the server does not listen until the ${slow.modelName} index is ready`, async (t) => {
+    mongoose.connect = async () => {};
+    const nextTurn = () => new Promise((resolve) => setImmediate(resolve));
+
+    let release;
+    const held = new Promise((resolve) => {
+      release = resolve;
+    });
+    slow.init = () => held;
+    ready.init = async () => {};
+
+    // Notes the call instead of opening a port.
+    const listen = t.mock.method(express.application, "listen", () => {});
+    delete require.cache[require.resolve("../server")]; // so that it starts again
+    require("../server");
+
+    await nextTurn();
+    assert.equal(listen.mock.callCount(), 0);
+    release();
+    await nextTurn();
+    assert.equal(listen.mock.callCount(), 1);
+  });
+}

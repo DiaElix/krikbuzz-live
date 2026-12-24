@@ -94,7 +94,7 @@ test("GET /api/teams/:id returns 404 for an unknown team", async () => {
   assert.deepEqual(logged, []);
 });
 
-test("team addresses are read-only and ignore login details", async () => {
+test("reading teams needs no login, but changing them does", async () => {
   const headers = { authorization: "Bearer not-a-token" };
   assert.equal((await get("", { headers }))[0], 200);
   assert.equal((await get(`/${indId}`, { headers }))[0], 200);
@@ -102,7 +102,7 @@ test("team addresses are read-only and ignore login details", async () => {
   const { port } = server.address();
   for (const [method, path] of [["POST", ""], ["PATCH", `/${indId}`], ["DELETE", `/${indId}`]]) {
     const response = await fetch(`http://127.0.0.1:${port}/api/teams${path}`, { method });
-    assert.equal(response.status, 404, method);
+    assert.equal(response.status, 401, method);
   }
 });
 

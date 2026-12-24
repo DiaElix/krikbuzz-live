@@ -1,6 +1,10 @@
 const AppError = require("../utils/AppError");
 const Team = require("../models/Team");
 const Player = require("../models/Player");
+const Match = require("../models/Match");
+
+// The only fields an admin can send. Players are linked through Player.team.
+const EDITABLE = ["name", "shortName", "country", "logo"];
 
 // Fields are listed one by one, so a new field in a model stays private until it
 // is added here.
@@ -36,4 +40,83 @@ const getTeam = async (req, res) => {
   res.json({ team: { ...publicTeam(team), players: players.map(publicPlayer) } });
 };
 
-module.exports = { listTeams, getTeam };
+// Returns the submitted fields, or throws a 400. The model checks for blank or long
+// values and bad logos. Unknown fields are refused, so typing mistakes are noticed.
+const readTeamFields = (body) => {
+  const sent = Object.keys(body ?? {}); // body is undefined if none was sent
+  if (sent.length === 0 || sent.some((field) => !EDITABLE.includes(field))) {
+    throw new AppError(400, `Send only these fields: ${EDITABLE.join(", ")}`);
+  }
+
+  const errors = {};
+  for (const field of sent) {
+    if (typeof body[field] !== "string") errors[field] = `${field} must be text`;
+  }
+  if (Object.keys(errors).length > 0) {
+    throw new AppError(400, "Validation failed", errors);
+  }
+  return body;
+};
+
+// Refuses a name that another team has, ignoring capitals. Two requests at the
+// same instant could both pass, because no unique index covers names. shortName
+// has one, so its duplicates are always refused, by MongoDB itself.
+const checkNameIsFree = async (name, otherThan = {}) => {
+  const taken = await Team.exists({ name, ...otherThan }).collation({
+    locale: "en",
+    strength: 2, // "India" equals "INDIA"
+  });
+  if (taken) throw new AppError(409, "Record already exists", { name: "Already in use" });
+};
+
+const createTeam = async (req, res) => {
+  const fields = readTeamFields(req.body);
+  await checkNameIsFree(fields.name);
+  const team = await Team.create(fields);
+  res.status(201).json({ team: publicTeam(team) });
+};
+
+// Finding and updating is one step in MongoDB, and it never creates a team.
+const updateTeam = async (req, res) => {
+  const { id } = req.params;
+  const fields = readTeamFields(req.body);
+  if (fields.name !== undefined) {
+    await checkNameIsFree(fields.name, { _id: { $ne: id } });
+  }
+  const team = await Team.findOneAndUpdate(
+    { _id: id },
+    { $set: fields },
+    { returnDocument: "after", runValidators: true }
+  );
+  if (!team) throw new AppError(404, "Team not found");
+  res.json({ team: publicTeam(team) });
+};
+
+// Deletes only a team that nothing uses. Players and matches are never deleted.
+//
+// LIMITATION: the checks and the delete are separate steps, so a player or match
+// added between them would be left without its team. No endpoint can add either
+// yet. Before adding one, make this safe, for example with a transaction in which
+// both sides write to the team's record.
+const deleteTeam = async (req, res) => {
+  const team = await Team.findById(req.params.id);
+  if (!team) throw new AppError(404, "Team not found");
+
+  const { _id } = team;
+  const [player, match] = await Promise.all([
+    Player.exists({ team: _id }),
+    Match.exists({ $or: [{ team1: _id }, { team2: _id }, { tossWinner: _id }] }),
+  ]);
+  if (player || match) {
+    throw new AppError(409, "This team is still in use, so it cannot be deleted", {
+      ...(player && { players: "The team still has players" }),
+      ...(match && { matches: "The team is part of a match" }),
+    });
+  }
+
+  const { deletedCount } = await Team.deleteOne({ _id });
+  if (deletedCount === 0) throw new AppError(404, "Team not found"); // just deleted
+  res.status(204).end();
+};
+
+module.exports = { listTeams, getTeam, createTeam, updateTeam, deleteTeam };

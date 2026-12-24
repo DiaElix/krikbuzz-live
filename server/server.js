@@ -54,6 +54,10 @@ const startServer = async () => {
     await User.init().catch(() => {
       throw new Error("Could not prepare the unique email index");
     });
+    // The same for the index that stops two teams sharing a short name.
+    await Team.init().catch(() => {
+      throw new Error("Could not prepare the unique team index");
+    });
 
     console.log("All database models loaded successfully!");
 
