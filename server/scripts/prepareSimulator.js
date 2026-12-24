@@ -400,4 +400,4 @@ const run = async (args, input = process.stdin, output = process.stdout) => {
 // Only when started from the terminal, not when loaded by a test.
 if (require.main === module) run(process.argv.slice(2));
 
-module.exports = { prepareSimulator, confirmInTerminal, run };
+module.exports = { inspect, prepareSimulator, confirmInTerminal, run };

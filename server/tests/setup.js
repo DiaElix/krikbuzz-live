@@ -5,6 +5,7 @@ const mongoose = require("mongoose");
 process.env.MONGODB_URI = "mongodb://tests-must-not-connect.invalid";
 process.env.MONGODB_DB_NAME = "tests-only";
 process.env.JWT_SECRET = "tests-only-secret-not-used-anywhere-else";
+process.env.SIMULATOR_ENABLED = "false";
 
 mongoose.connect = async () => {
   throw new Error("Tests must not connect to a database");
