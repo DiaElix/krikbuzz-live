@@ -11,17 +11,23 @@ const DRIVER_METHODS = Object.getOwnPropertyDescriptors(Collection.prototype);
 const exactly = (a, b) => (typeof b === "boolean" ? a === b : String(a) === String(b));
 const ignoringCase = (a, b) => String(a).toLowerCase() === String(b).toLowerCase();
 
+// Limits for numbers or dates. MongoDB never finds a text when it is asked for a number,
+// or a number when it is asked for a date.
+const LIMITS = { $gte: (a, b) => a >= b, $lte: (a, b) => a <= b };
+const isLimit = ([name, limit]) =>
+  Object.hasOwn(LIMITS, name) && (typeof limit === "number" || limit instanceof Date);
+const isWithin = (value, [name, limit]) =>
+  (limit instanceof Date ? value instanceof Date : typeof value === "number") &&
+  LIMITS[name](value, limit);
+
 const matches = (doc, filter, same = exactly) =>
   Object.entries(filter).every(([field, wanted]) => {
     if (field === "$or") return wanted.some((part) => matches(doc, part, same));
     if (wanted?.$in) return wanted.$in.some((value) => same(doc[field], value));
     if (wanted?.$ne || wanted?.$ne === false) return !same(doc[field], wanted.$ne);
-    if (wanted?.$lte instanceof Date && Object.keys(wanted).length === 1) {
-      // MongoDB never finds a text or number when it is asked for a date.
-      return doc[field] instanceof Date && doc[field] <= wanted.$lte;
-    }
-    if (typeof wanted?.$gte === "number" && Object.keys(wanted).length === 1) {
-      return typeof doc[field] === "number" && doc[field] >= wanted.$gte;
+    const limits = Object.entries(wanted ?? {});
+    if (limits.length > 0 && limits.every(isLimit)) {
+      return limits.every((limit) => isWithin(doc[field], limit));
     }
     if (field.startsWith("$") || (wanted && Object.keys(wanted).some((key) => key.startsWith("$")))) {
       throw new Error("fakeCollection does not support this filter");
