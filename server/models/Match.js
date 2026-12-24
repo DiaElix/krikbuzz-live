@@ -17,7 +17,7 @@ const matchSchema = new mongoose.Schema(
 
     format: {
       type: String,
-      enum: ["T20", "ODI", "Test"],
+      enum: { values: ["T20", "ODI", "Test"], message: "Format must be T20, ODI or Test" },
       required: true,
     },
 
@@ -25,7 +25,7 @@ const matchSchema = new mongoose.Schema(
       type: String,
       required: true,
       trim: true,
-      maxlength: 150,
+      maxlength: [150, "Venue must be at most 150 characters"],
     },
 
     startTime: {

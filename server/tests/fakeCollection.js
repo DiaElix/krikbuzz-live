@@ -52,6 +52,7 @@ const conflict = () =>
 // and reach the real records only on commit.
 class FakeTransaction {
   constructor() {
+    this.busy = false; // true while an operation is running
     this.changes = [];
     this.held = [];
     this.origins = new Map();
@@ -137,6 +138,10 @@ const fakeTransactions = () => {
       },
       commitTransaction: async () => {
         log.push("commit");
+        if (session.fake.busy) {
+          finish(false, "TRANSACTION_ABORTED");
+          throw new MongoServerError({ message: "Committed before every step had finished" });
+        }
         const error = log.failCommits.shift();
         if (!error) return finish(true, "TRANSACTION_COMMITTED");
         // With this label the result is unknown, so the driver only commits again.
@@ -170,11 +175,22 @@ const fakeCollection = (Model, docs, { unique } = {}) => {
   queries.sessions = [];
 
   // Runs one operation in the caller's transaction, or else in one of its own.
-  const run = (options, work) => {
+  const run = async (options, work) => {
     queries.sessions.push(options?.session);
     if (options?.session) {
-      if (!options.session.fake) throw new Error("This transaction has already ended");
-      return work(options.session.fake, options.session.fake.views.get(store));
+      const transaction = options.session.fake;
+      if (!transaction) throw new Error("This transaction has already ended");
+      // MongoDB does not support parallel steps in one transaction. A real step takes
+      // time, so each one lasts until the next turn, and must not overlap another.
+      if (transaction.busy) throw new Error("Steps in a transaction must run one at a time");
+      transaction.busy = true;
+      try {
+        const result = work(transaction, transaction.views.get(store));
+        await new Promise((resolve) => setImmediate(resolve));
+        return result;
+      } finally {
+        transaction.busy = false;
+      }
     }
     const own = new FakeTransaction();
     let done = false;
@@ -207,8 +223,9 @@ const fakeCollection = (Model, docs, { unique } = {}) => {
   Model.collection.find = (filter, options) => ({
     toArray: async () => find(filter, options),
   });
-  Model.collection.findOne = async (filter, options) => find(filter, options)[0] ?? null;
-  Model.collection.countDocuments = async (filter, options) => find(filter, options).length;
+  Model.collection.findOne = async (filter, options) => (await find(filter, options))[0] ?? null;
+  Model.collection.countDocuments = async (filter, options) =>
+    (await find(filter, options)).length;
 
   Model.collection.insertOne = async (doc, options) =>
     run(options, (transaction, view) => {
@@ -229,17 +246,17 @@ const fakeCollection = (Model, docs, { unique } = {}) => {
       transaction.update(store, doc, $set);
       return { ...doc };
     });
-  // Supports only adding to number fields.
-  Model.collection.updateOne = async (filter, { $inc, ...others }, options) =>
+  // Supports only setting fields and adding to number fields.
+  Model.collection.updateOne = async (filter, { $inc = {}, $set = {}, ...others }, options) =>
     run(options, (transaction, view) => {
       queries.writes.push("updateOne");
-      if (!$inc || Object.keys(others).length > 0 || options.upsert) {
+      if (Object.keys(others).length > 0 || options.upsert) {
         throw new Error("fakeCollection does not support this update");
       }
       const doc = view.find((candidate) => matches(candidate, filter));
       if (!doc) return { acknowledged: true, matchedCount: 0, modifiedCount: 0 };
-      const values = Object.entries($inc).map(([field, by]) => [field, (doc[field] ?? 0) + by]);
-      transaction.update(store, doc, Object.fromEntries(values));
+      const added = Object.entries($inc).map(([field, by]) => [field, (doc[field] ?? 0) + by]);
+      transaction.update(store, doc, { ...$set, ...Object.fromEntries(added) });
       return { acknowledged: true, matchedCount: 1, modifiedCount: 1 };
     });
   Model.collection.deleteOne = async (filter, options) =>

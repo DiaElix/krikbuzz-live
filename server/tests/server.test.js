@@ -55,9 +55,9 @@ test("db name is opt-in; server starts and answers", async () => {
     const bad = await fetch(`http://127.0.0.1:${PORT}/api/${name}/bad-id`);
     assert.equal(bad.status, 400);
     assert.equal((await bad.json()).message, "Invalid ID");
+    const create = await fetch(`http://127.0.0.1:${PORT}/api/${name}`, { method: "POST" });
+    assert.equal(create.status, 401);
   }
-  const create = await fetch(`http://127.0.0.1:${PORT}/api/teams`, { method: "POST" });
-  assert.equal(create.status, 401);
 
   assert.deepEqual(mongoose.modelNames().sort(), [
     "Commentary",

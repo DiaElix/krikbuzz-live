@@ -1,5 +1,9 @@
 const AppError = require("../utils/AppError");
 const Match = require("../models/Match");
+const Innings = require("../models/Innings");
+const Delivery = require("../models/Delivery");
+const Commentary = require("../models/Commentary");
+const { inTransaction, claimTeams } = require("../utils/transaction");
 
 const STATUSES = Match.schema.path("status").enumValues;
 const DEFAULT_LIMIT = 20;
@@ -85,4 +89,123 @@ const getMatch = async (req, res) => {
   res.json({ match: publicMatch(match) });
 };
 
-module.exports = { listMatches, getMatch };
+// The only fields an admin can send.
+const EDITABLE = ["team1", "team2", "format", "venue", "startTime"];
+const SIMULATOR_ONLY = [
+  "status",
+  "tossWinner",
+  "tossDecision",
+  "currentInnings",
+  "result",
+  "isSimulated",
+];
+
+const TEAM_ID = /^[0-9a-f]{24}$/i; // the text form of a MongoDB ObjectId
+
+// For example 2027-01-15T14:00:00+05:30, or ending in Z for UTC. Without a time
+// zone, the meaning would depend on where the server runs.
+const DATE_TIME = /^(\d{4}-\d\d-\d\d)T\d\d:\d\d(:\d\d(\.\d{1,3})?)?(Z|[+-]\d\d:\d\d)$/;
+
+const startTimeProblem = (text) => {
+  const [, day] = DATE_TIME.exec(text) ?? [];
+  const time = Date.parse(text);
+  // JavaScript reads 30 February as 2 March, so check that the day stays the same.
+  if (!day || Number.isNaN(time) || !new Date(day).toISOString().startsWith(day)) {
+    return "startTime must be a real date and time with a time zone";
+  }
+  return time > Date.now() ? undefined : "startTime must be in the future";
+};
+
+const fieldProblem = (field, value) => {
+  if (typeof value !== "string") return `${field} must be text`;
+  if (field === "startTime") return startTimeProblem(value);
+  if (field.startsWith("team") && !TEAM_ID.test(value)) return `${field} must be a valid ID`;
+  return undefined; // the model checks format and venue
+};
+
+// Returns the submitted fields, or throws a 400 that never repeats a value.
+const readMatchFields = (body) => {
+  const sent = Object.keys(body ?? {}); // body is undefined if none was sent
+  const errors = {};
+  for (const field of SIMULATOR_ONLY) {
+    if (sent.includes(field)) errors[field] = `${field} is set by the match simulator`;
+  }
+  for (const field of EDITABLE) {
+    const problem = sent.includes(field) && fieldProblem(field, body[field]);
+    if (problem) errors[field] = problem;
+  }
+  if (Object.keys(errors).length > 0) {
+    throw new AppError(400, "Validation failed", errors);
+  }
+  if (sent.length === 0 || sent.some((field) => !EDITABLE.includes(field))) {
+    throw new AppError(400, `Send only these fields: ${EDITABLE.join(", ")}`);
+  }
+  return body;
+};
+
+// Saves a new or changed match inside a transaction, and loads its team details.
+// Both teams are always claimed, even one that did not change, so neither can be
+// deleted meanwhile. The match uses the session it was given, in every step.
+const saveWithTeams = async (match, session) => {
+  const missing = await claimTeams([match.team1, match.team2], session);
+  if (missing.length > 0) {
+    const isMissing = (field) => missing.some((id) => id.equals(match[field]));
+    const fields = ["team1", "team2"].filter(isMissing);
+    const errors = Object.fromEntries(fields.map((field) => [field, "Team not found"]));
+    throw new AppError(400, "Validation failed", errors);
+  }
+  await match.save({ session }); // the model refuses a team playing itself
+  // One lookup at a time, because a transaction cannot run steps in parallel.
+  return match.populate({ ...TEAMS, ordered: true });
+};
+
+const createMatch = async (req, res) => {
+  const fields = readMatchFields(req.body);
+  const match = await inTransaction((session) => saveWithTeams(new Match(fields), session));
+  res.status(201).json({ match: publicMatch(match) });
+};
+
+// Records saved before "status" existed count as upcoming, by the model's default.
+const findUpcoming = async (id, session) => {
+  const match = await Match.findById(id).session(session);
+  if (!match) throw new AppError(404, "Match not found");
+  if (match.status !== "upcoming") {
+    throw new AppError(409, "Only upcoming matches can be changed or deleted");
+  }
+  return match;
+};
+
+// If the match changes meanwhile, for example because it goes live, MongoDB makes
+// this start again, and the new status is checked.
+const updateMatch = async (req, res) => {
+  const fields = readMatchFields(req.body);
+  const match = await inTransaction(async (session) => {
+    const found = await findUpcoming(req.params.id, session);
+    found.set(fields);
+    return saveWithTeams(found, session);
+  });
+  res.json({ match: publicMatch(match) });
+};
+
+// Deletes only an upcoming match that has no scoring data. Scoring data is never
+// deleted.
+//
+// RULE FOR THE SIMULATOR: every transaction that adds an innings, delivery or
+// commentary must also write to the match itself, for example its status. MongoDB
+// notices two transactions getting in each other's way only if both write to the
+// same record. Without that write, scoring data added after the checks below would
+// be left without its match.
+const deleteMatch = async (req, res) => {
+  await inTransaction(async (session) => {
+    const { _id } = await findUpcoming(req.params.id, session);
+    for (const Model of [Innings, Delivery, Commentary]) {
+      if (await Model.exists({ match: _id }).session(session)) {
+        throw new AppError(409, "This match has scoring data, so it cannot be deleted");
+      }
+    }
+    await Match.deleteOne({ _id }).session(session);
+  });
+  res.status(204).end(); // only after the change has been saved
+};
+
+module.exports = { listMatches, getMatch, createMatch, updateMatch, deleteMatch };

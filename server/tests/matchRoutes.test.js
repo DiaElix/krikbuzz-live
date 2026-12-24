@@ -213,7 +213,7 @@ test("GET /api/matches rejects bad queries without a database query", async () =
   assert.equal((await list("?status[$ne]=live"))[1].total, 5);
 });
 
-test("match addresses are read-only and ignore login details", async () => {
+test("reading matches needs no login, but changing them does", async () => {
   const headers = { authorization: "Bearer not-a-token" };
   assert.equal((await get("", { headers }))[0], 200);
   assert.equal((await get(`/${done._id}`, { headers }))[0], 200);
@@ -221,7 +221,7 @@ test("match addresses are read-only and ignore login details", async () => {
   const { port } = server.address();
   for (const [method, path] of [["POST", ""], ["PATCH", `/${done._id}`], ["DELETE", `/${done._id}`]]) {
     const response = await fetch(`http://127.0.0.1:${port}/api/matches${path}`, { method });
-    assert.equal(response.status, 404, method);
+    assert.equal(response.status, 401, method);
   }
 });
 
