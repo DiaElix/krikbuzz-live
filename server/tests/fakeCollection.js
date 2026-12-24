@@ -15,6 +15,13 @@ const matches = (doc, filter, same = exactly) =>
     if (field === "$or") return wanted.some((part) => matches(doc, part, same));
     if (wanted?.$in) return wanted.$in.some((value) => same(doc[field], value));
     if (wanted?.$ne) return !same(doc[field], wanted.$ne);
+    if (wanted?.$lte instanceof Date && Object.keys(wanted).length === 1) {
+      // MongoDB never finds a text or number when it is asked for a date.
+      return doc[field] instanceof Date && doc[field] <= wanted.$lte;
+    }
+    if (typeof wanted?.$gte === "number" && Object.keys(wanted).length === 1) {
+      return typeof doc[field] === "number" && doc[field] >= wanted.$gte;
+    }
     if (field.startsWith("$") || (wanted && Object.keys(wanted).some((key) => key.startsWith("$")))) {
       throw new Error("fakeCollection does not support this filter");
     }
@@ -22,7 +29,9 @@ const matches = (doc, filter, same = exactly) =>
   });
 
 const compare = (a, b) => {
-  const [x, y] = [a, b].map((v) => (v instanceof Date ? v.getTime() : String(v)));
+  const areNumbers = typeof a === "number" && typeof b === "number";
+  const simple = (v) => (v instanceof Date ? v.getTime() : areNumbers ? v : String(v));
+  const [x, y] = [simple(a), simple(b)];
   return x < y ? -1 : x > y ? 1 : 0;
 };
 
@@ -35,6 +44,38 @@ const sorted = (docs, sort) => {
     }
     return 0;
   });
+};
+
+// Leaves out the fields that were not asked for, as MongoDB does. So a test fails if the
+// app uses a field that it did not load.
+const project = (doc, projection = {}) => {
+  const chosen = Object.entries(projection);
+  if (!chosen.every(([, value]) => [0, 1].includes(Number(value)))) {
+    throw new Error("fakeCollection does not support this projection");
+  }
+  const others = chosen.filter(([field]) => field !== "_id");
+  const listsWanted = others.some(([, value]) => Number(value) === 1);
+  const isKept = (field) => {
+    if (field in projection) return Number(projection[field]) === 1;
+    return field === "_id" || !listsWanted;
+  };
+  return Object.fromEntries(Object.entries(doc).filter(([field]) => isKept(field)));
+};
+
+// Two records with the same text here have the same values in these fields.
+const keyOf = (doc, fields) => JSON.stringify(fields.map((field) => String(doc[field] ?? null)));
+
+// Supports only setting whole fields and adding to number fields.
+const newValues = (doc, { $inc = {}, $set = {}, ...others }, options) => {
+  const fields = [...Object.keys($inc), ...Object.keys($set)];
+  const isUnsupported =
+    Object.keys(others).length > 0 ||
+    options?.upsert ||
+    fields.some((field) => field.includes(".")) ||
+    Object.keys($inc).some((field) => !["number", "undefined"].includes(typeof doc[field]));
+  if (isUnsupported) throw new Error("fakeCollection does not support this update");
+  const added = Object.entries($inc).map(([field, by]) => [field, (doc[field] ?? 0) + by]);
+  return { ...$set, ...Object.fromEntries(added) };
 };
 
 // These aggregation stages write to a collection. MongoDB allows them only as the last
@@ -51,8 +92,10 @@ const findWriteStage = (value) => {
   return undefined;
 };
 
-// Every collection in use: Model -> { docs, versions, holders }. "versions" counts
-// the changes to each record, and "holders" says which transaction is changing it.
+// Every collection in use: Model -> { docs, versions, holders, uniqueKeys, adding }.
+// "versions" counts the changes to each record, and "holders" says which transaction is
+// changing it. "uniqueKeys" lists the fields of each unique index, and "adding" says
+// which transaction is adding a record with those values.
 const stores = new Map();
 
 // The error MongoDB sends when two transactions change the same record. The label
@@ -71,6 +114,8 @@ class FakeTransaction {
     this.busy = false; // true while an operation is running
     this.changes = [];
     this.held = [];
+    this.adding = [];
+    this.removed = new Set();
     this.origins = new Map();
     this.views = new Map();
     for (const store of stores.values()) {
@@ -94,8 +139,19 @@ class FakeTransaction {
     return doc;
   }
 
+  // Also refuses a record that somebody else is adding, or added after the start.
   insert(store, doc) {
     const copy = { ...doc };
+    for (const fields of store.uniqueKeys) {
+      const key = `${fields}: ${keyOf(doc, fields)}`;
+      const isTaken = store.docs.some(
+        (other) => !this.removed.has(other) && keyOf(other, fields) === keyOf(doc, fields)
+      );
+      const adder = store.adding.get(key);
+      if (isTaken || (adder && adder !== this)) throw conflict();
+      store.adding.set(key, this);
+      this.adding.push([store, key]);
+    }
     this.views.get(store).push(copy);
     this.changes.push(() => store.docs.push(copy));
   }
@@ -110,6 +166,7 @@ class FakeTransaction {
     const doc = this.claim(store, copy);
     const view = this.views.get(store);
     view.splice(view.indexOf(copy), 1);
+    if (doc) this.removed.add(doc);
     this.changes.push(() => {
       store.docs.splice(store.docs.indexOf(doc ?? copy), 1);
       if (doc) this.touch(store, doc);
@@ -123,6 +180,9 @@ class FakeTransaction {
   finish(save) {
     if (save) for (const change of this.changes) change();
     for (const [store, doc] of this.held) store.holders.delete(doc);
+    for (const [store, key] of this.adding) {
+      if (store.adding.get(key) === this) store.adding.delete(key);
+    }
   }
 }
 
@@ -180,13 +240,23 @@ const fakeTransactions = () => {
 };
 
 // Makes "Model" use "docs", which writes change. "unique" names a field that has a
-// unique index. "indexes" lists the collection's indexes besides the one on _id, as
-// MongoDB describes them, or is null if the collection does not exist yet. Returns a list that records each query made. Its "writes" property
-// lists the name of each write attempted, and "sessions" lists the session given to
-// each operation (undefined if there was none).
-const fakeCollection = (Model, docs, { unique, indexes = [] } = {}) => {
+// unique index, and "uniqueKeys" lists the fields of each unique index with several.
+// "indexes" lists the collection's indexes besides the one on _id, as MongoDB describes
+// them, or is null if the collection does not exist yet. These only describe: use
+// "uniqueKeys" to have duplicates refused.
+//
+// Returns a list that records each query made. Its "writes" property lists the name of each
+// write attempted, and "sessions" lists the session given to each operation (undefined if
+// there was none).
+const fakeCollection = (Model, docs, { unique, uniqueKeys = [], indexes = [] } = {}) => {
   let allIndexes = indexes && [{ v: 2, key: { _id: 1 }, name: "_id_" }, ...indexes];
-  const store = { docs, versions: new WeakMap(), holders: new Map() };
+  const store = {
+    docs,
+    versions: new WeakMap(),
+    holders: new Map(),
+    uniqueKeys: [["_id"], ...(unique ? [[unique]] : []), ...uniqueKeys],
+    adding: new Map(),
+  };
   stores.set(Model, store);
   const queries = [];
   queries.writes = [];
@@ -235,18 +305,21 @@ const fakeCollection = (Model, docs, { unique, indexes = [] } = {}) => {
   const find = (filter, options = {}) =>
     run(options, (transaction, view) => {
       queries.push(filter);
-      const { sort, skip = 0, limit, collation } = options;
+      const { sort, skip = 0, limit, collation, projection } = options;
       if (collation && collation.strength !== 2) throw new Error("Unsupported collation");
       const same = collation ? ignoringCase : exactly;
       const found = sorted(view.filter((doc) => matches(doc, filter, same)), sort);
-      return found.slice(skip, limit ? skip + limit : undefined).map((doc) => ({ ...doc }));
+      const page = found.slice(skip, limit ? skip + limit : undefined);
+      return page.map((doc) => project(doc, projection));
     });
   const checkUnique = (view, changed, original) => {
-    if (!unique || !view.some((doc) => doc !== original && doc[unique] === changed[unique])) return;
-    throw Object.assign(new Error("E11000 duplicate key"), {
-      code: 11000,
-      keyPattern: { [unique]: 1 },
-    });
+    for (const fields of store.uniqueKeys) {
+      const key = keyOf(changed, fields);
+      if (!view.some((doc) => doc !== original && keyOf(doc, fields) === key)) continue;
+      throw Object.assign(new MongoServerError({ message: "E11000 duplicate key", code: 11000 }), {
+        keyPattern: Object.fromEntries(fields.map((field) => [field, 1])),
+      });
+    }
   };
 
   Model.collection.find = (filter, options) => ({
@@ -260,36 +333,34 @@ const fakeCollection = (Model, docs, { unique, indexes = [] } = {}) => {
     run(options, (transaction, view) => {
       queries.writes.push("insertOne");
       if (!allIndexes) throw new Error("The collection must be created first");
-      if (view.some((other) => exactly(other._id, doc._id))) {
-        throw new MongoServerError({ message: "E11000 duplicate key", code: 11000 });
-      }
       checkUnique(view, doc);
       transaction.insert(store, doc);
       return { acknowledged: true, insertedId: doc._id };
     });
-  Model.collection.findOneAndUpdate = async (filter, { $set, ...others }, options) =>
+  // Changes the first record found, and returns it.
+  const change = (transaction, view, filter, update, options) => {
+    const doc = view.find((candidate) => matches(candidate, filter));
+    const values = newValues(doc ?? {}, update, options);
+    if (!doc) return null;
+    checkUnique(view, { ...doc, ...values }, doc);
+    transaction.update(store, doc, values);
+    return doc;
+  };
+  Model.collection.findOneAndUpdate = async (filter, update, options) =>
     run(options, (transaction, view) => {
       queries.writes.push("findOneAndUpdate");
-      if (Object.keys(others).length > 0 || options.upsert || options.returnDocument !== "after") {
+      if (options.returnDocument !== "after") {
         throw new Error("fakeCollection does not support this update");
       }
-      const doc = view.find((candidate) => matches(candidate, filter));
-      if (!doc) return null;
-      checkUnique(view, { ...doc, ...$set }, doc);
-      transaction.update(store, doc, $set);
-      return { ...doc };
+      const doc = change(transaction, view, filter, update, options);
+      return doc && project(doc, options.projection);
     });
-  // Supports only setting fields and adding to number fields.
-  Model.collection.updateOne = async (filter, { $inc = {}, $set = {}, ...others }, options) =>
+  Model.collection.updateOne = async (filter, update, options) =>
     run(options, (transaction, view) => {
       queries.writes.push("updateOne");
-      if (Object.keys(others).length > 0 || options.upsert) {
-        throw new Error("fakeCollection does not support this update");
+      if (!change(transaction, view, filter, update, options)) {
+        return { acknowledged: true, matchedCount: 0, modifiedCount: 0 };
       }
-      const doc = view.find((candidate) => matches(candidate, filter));
-      if (!doc) return { acknowledged: true, matchedCount: 0, modifiedCount: 0 };
-      const added = Object.entries($inc).map(([field, by]) => [field, (doc[field] ?? 0) + by]);
-      transaction.update(store, doc, { ...$set, ...Object.fromEntries(added) });
       return { acknowledged: true, matchedCount: 1, modifiedCount: 1 };
     });
   Model.collection.deleteOne = async (filter, options) =>
