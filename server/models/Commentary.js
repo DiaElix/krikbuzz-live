@@ -21,6 +21,15 @@ const commentarySchema = new mongoose.Schema(
       default: null,
     },
 
+    // The sequence of the delivery this text belongs to. 0 means before the first ball.
+    // Several texts can share a number, for example a wicket that ends the innings.
+    sequence: {
+      type: Number,
+      required: true,
+      min: 0,
+      validate: { validator: Number.isInteger, message: "sequence must be a whole number" },
+    },
+
     overNumber: {
       type: Number,
       required: true,
@@ -57,7 +66,15 @@ const commentarySchema = new mongoose.Schema(
       default: "normal",
     },
   },
-  { timestamps: true }
+  {
+    timestamps: true,
+    // The index below is built only by a command that asks first, never just by
+    // starting the server.
+    autoIndex: false,
+  }
 );
+
+// Finds a match's commentary in order.
+commentarySchema.index({ match: 1, sequence: 1 });
 
 module.exports = mongoose.model("Commentary", commentarySchema);

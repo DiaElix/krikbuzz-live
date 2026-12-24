@@ -71,6 +71,30 @@ const matchSchema = new mongoose.Schema(
       type: Boolean,
       default: true,
     },
+
+    // The two fields below are set only by the simulator. Only new matches get a
+    // default. Otherwise, editing a match saved before these fields existed would
+    // also write them to it. In such a match, "missing" means 0 and false.
+
+    // How many balls have been bowled in the whole match, including wides and
+    // no-balls. The next delivery's sequence is one more. The simulator adds 1 for
+    // every ball, which is also the write to the match that deleteMatch relies on.
+    deliveryCount: {
+      type: Number,
+      default() {
+        return this.isNew ? 0 : undefined;
+      },
+      min: 0,
+      validate: { validator: Number.isInteger, message: "deliveryCount must be a whole number" },
+    },
+
+    // True for matches played by the demo simulator.
+    isDemo: {
+      type: Boolean,
+      default() {
+        return this.isNew ? false : undefined;
+      },
+    },
   },
   { timestamps: true }
 );

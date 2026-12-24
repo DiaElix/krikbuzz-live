@@ -15,6 +15,16 @@ const deliverySchema = new mongoose.Schema(
       required: true,
     },
 
+    // The ball's place in the whole match: 1, 2, 3 and so on, through both innings.
+    // Over and ball numbers cannot be used for this, because the ball after a wide or
+    // no-ball has the same numbers again.
+    sequence: {
+      type: Number,
+      required: true,
+      min: 1,
+      validate: { validator: Number.isInteger, message: "sequence must be a whole number" },
+    },
+
     overNumber: {
       type: Number,
       required: true,
@@ -30,6 +40,13 @@ const deliverySchema = new mongoose.Schema(
     },
 
     batter: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: "Player",
+      required: true,
+    },
+
+    // The batter at the other end when the ball was bowled.
+    nonStriker: {
       type: mongoose.Schema.Types.ObjectId,
       ref: "Player",
       required: true,
@@ -88,12 +105,28 @@ const deliverySchema = new mongoose.Schema(
       default: "",
     },
   },
-  { timestamps: true }
+  {
+    timestamps: true,
+    // The index below is built only by a command that asks first, never just by
+    // starting the server.
+    autoIndex: false,
+  }
 );
+
+// Stops the same ball from being saved twice. It also finds a match's deliveries in
+// order.
+deliverySchema.index({ match: 1, sequence: 1 }, { unique: true });
+
+// Works for both a plain ObjectId and a populated document.
+const idOf = (ref) => String(ref?._id ?? ref);
 
 // Checks that related fields agree with each other.
 // Runs on save() and create(), but not on updateOne() or findOneAndUpdate().
 deliverySchema.pre("validate", function () {
+  if (this.batter && this.nonStriker && idOf(this.batter) === idOf(this.nonStriker)) {
+    this.invalidate("nonStriker", "batter and nonStriker must be different");
+  }
+
   // Extra runs need a type, and a type needs extra runs.
   if (this.extras > 0 !== Boolean(this.extraType)) {
     this.invalidate("extraType", "extras and extraType must be set together");

@@ -4,6 +4,7 @@ const assert = require("node:assert");
 const fs = require("node:fs");
 const vm = require("node:vm");
 const Delivery = require("../models/Delivery");
+const Innings = require("../models/Innings");
 const scoring = require("../simulator/scoring");
 const { randomBall, randomBowler } = require("../simulator/randomBall");
 
@@ -725,28 +726,57 @@ test("random innings are complete, add up and look like T20 cricket", () => {
 
 // ---- Fitting in with the rest of the app ----
 
-// STEP 5C MUST ADD "nonStriker" to the Delivery model. Until then the model leaves it
-// out without any error, so saving a delivery would lose it. This test fails once the
-// field is added. Then remove the exception, so that every field must be kept.
-const NOT_IN_THE_MODEL_YET = ["nonStriker"];
-
-test("the Delivery model keeps every field of a delivery except nonStriker", async () => {
-  const owner = { match: "c".repeat(24), innings: "d".repeat(24) };
+test("the Delivery model keeps every field of a delivery", async () => {
   const seen = new Set();
   for (let seed = 0; seed < 5; seed++) {
-    for (const delivery of playInnings(seeded(seed)).deliveries) {
-      const doc = new Delivery({ ...owner, ...delivery });
+    for (const [index, delivery] of playInnings(seeded(seed)).deliveries.entries()) {
+      // The simulator adds these three. The engine does not know about them.
+      const place = { match: "c".repeat(24), innings: "d".repeat(24), sequence: index + 1 };
+      const doc = new Delivery({ ...place, ...delivery });
       await doc.validate();
       const saved = doc.toObject();
-      const lost = Object.keys(delivery).filter((field) => !Object.hasOwn(saved, field));
-      assert.deepEqual(lost, NOT_IN_THE_MODEL_YET);
-      for (const [field, value] of Object.entries(delivery)) {
-        if (!lost.includes(field)) assert.equal(String(saved[field]), String(value), field);
+      for (const [field, value] of Object.entries({ ...place, ...delivery })) {
+        assert.ok(Object.hasOwn(saved, field), `${field} was lost`);
+        assert.equal(String(saved[field]), String(value), field);
       }
       seen.add(delivery.wicketType ?? delivery.extraType);
     }
   }
   assert.ok(seen.has("wide") && seen.has("caught") && seen.has(null));
+});
+
+test("the Innings model keeps who is playing after every ball", async () => {
+  const teams = { match: "c".repeat(24), battingTeam: "d".repeat(24), bowlingTeam: "e".repeat(24) };
+  const FIELDS = ["battingOrder", "bowlers", "striker", "nonStriker", "bowler", "freeHit",
+    "runs", "wickets", "balls", "extras", "status"];
+  const endings = new Set();
+  const check = async (state) => {
+    const values = Object.fromEntries(FIELDS.map((field) => [field, state[field]]));
+    const doc = new Innings({ ...teams, inningsNumber: 1, ...values });
+    await doc.validate();
+    const saved = JSON.parse(JSON.stringify(doc));
+    for (const field of FIELDS) assert.deepEqual(saved[field], state[field], field);
+    endings.add(state.endedBy);
+  };
+  for (const [seed, target] of [[0, null], [1, 120], [2, 300]]) {
+    const random = seeded(seed);
+    let state = startInnings({ battingOrder: BATTERS, bowlers: BOWLERS, target });
+    await check(state);
+    while (state.status === "in_progress") {
+      if (state.bowler === null) state = startOver(state, randomBowler(state, random));
+      state = playBall(state, randomBall(state, random)).state;
+      await check(state);
+    }
+  }
+  // All out as well, where one batter's place is empty.
+  let state = begin();
+  while (state.status === "in_progress") {
+    if (state.bowler === null) state = startOver(state, Y);
+    state = play(state, out("bowled", state.striker));
+  }
+  assert.equal(state.striker, null);
+  await check(state);
+  assert.ok(["target", "allOut"].every((ending) => endings.has(ending)));
 });
 
 // Runs a simulator file by itself, in a place without files, network, timers, process
