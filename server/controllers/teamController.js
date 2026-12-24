@@ -2,6 +2,7 @@ const AppError = require("../utils/AppError");
 const Team = require("../models/Team");
 const Player = require("../models/Player");
 const Match = require("../models/Match");
+const { inTransaction } = require("../utils/transaction");
 
 // The only fields an admin can send. Players are linked through Player.team.
 const EDITABLE = ["name", "shortName", "country", "logo"];
@@ -94,29 +95,29 @@ const updateTeam = async (req, res) => {
 
 // Deletes only a team that nothing uses. Players and matches are never deleted.
 //
-// LIMITATION: the checks and the delete are separate steps, so a player or match
-// added between them would be left without its team. No endpoint can add either
-// yet. Before adding one, make this safe, for example with a transaction in which
-// both sides write to the team's record.
+// The checks and the delete are one transaction. If a player or match is added in
+// the meantime with claimTeams, MongoDB cancels one of the two and it starts again,
+// so a team can never disappear from under a new player or match.
 const deleteTeam = async (req, res) => {
-  const team = await Team.findById(req.params.id);
-  if (!team) throw new AppError(404, "Team not found");
+  await inTransaction(async (session) => {
+    const team = await Team.findById(req.params.id).session(session);
+    if (!team) throw new AppError(404, "Team not found");
 
-  const { _id } = team;
-  const [player, match] = await Promise.all([
-    Player.exists({ team: _id }),
-    Match.exists({ $or: [{ team1: _id }, { team2: _id }, { tossWinner: _id }] }),
-  ]);
-  if (player || match) {
-    throw new AppError(409, "This team is still in use, so it cannot be deleted", {
-      ...(player && { players: "The team still has players" }),
-      ...(match && { matches: "The team is part of a match" }),
-    });
-  }
+    const { _id } = team;
+    const player = await Player.exists({ team: _id }).session(session);
+    const match = await Match.exists({
+      $or: [{ team1: _id }, { team2: _id }, { tossWinner: _id }],
+    }).session(session);
+    if (player || match) {
+      throw new AppError(409, "This team is still in use, so it cannot be deleted", {
+        ...(player && { players: "The team still has players" }),
+        ...(match && { matches: "The team is part of a match" }),
+      });
+    }
 
-  const { deletedCount } = await Team.deleteOne({ _id });
-  if (deletedCount === 0) throw new AppError(404, "Team not found"); // just deleted
-  res.status(204).end();
+    await Team.deleteOne({ _id }).session(session);
+  });
+  res.status(204).end(); // only after the change has been saved
 };
 
 module.exports = { listTeams, getTeam, createTeam, updateTeam, deleteTeam };

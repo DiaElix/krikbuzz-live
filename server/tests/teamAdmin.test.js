@@ -1,11 +1,14 @@
 const { newId } = require("./setup");
 const fakeCollection = require("./fakeCollection");
+const { fakeTransactions } = fakeCollection;
 const test = require("node:test");
 const assert = require("node:assert");
 const express = require("express");
+const mongoose = require("mongoose");
 const teamRoutes = require("../routes/teamRoutes");
 const errorHandler = require("../middleware/errorHandler");
 const { createToken } = require("../utils/token");
+const { inTransaction, claimTeams } = require("../utils/transaction");
 const User = require("../models/User");
 const Team = require("../models/Team");
 const Player = require("../models/Player");
@@ -27,6 +30,8 @@ let server;
 let teams;
 let teamQueries;
 let otherQueries;
+let matches;
+let transactions;
 let logged;
 const realConsoleError = console.error;
 test.before(async () => {
@@ -41,18 +46,24 @@ test.beforeEach(() => {
     { _id: nepId, ...NEPAL, ...saved }, // nothing uses this one
   ];
   teamQueries = fakeCollection(Team, teams, { unique: "shortName" });
+  matches = [{ _id: newId(), team1: indId, team2: ausId }];
+  transactions = fakeTransactions();
   otherQueries = [
     fakeCollection(User, [{ _id: adminId, role: "admin" }, { _id: userId, role: "user" }]),
     fakeCollection(Player, [{ _id: newId(), name: "Virat Kohli", team: indId }]),
-    fakeCollection(Match, [{ _id: newId(), team1: indId, team2: ausId }]),
+    fakeCollection(Match, matches),
   ];
   logged = [];
   console.error = (...args) => logged.push(args.join(" "));
 });
 test.afterEach(() => {
   console.error = realConsoleError;
-  // Whatever happened, only teams may have been written to.
+  // Whatever happened, only teams may have been written to by the endpoints.
   for (const { writes } of otherQueries) assert.deepEqual(writes, []);
+  // And no transaction or session may be left open.
+  for (const session of transactions.sessions) {
+    assert.deepEqual([session.hasEnded, session.inTransaction(), session.fake], [true, false, null]);
+  }
 });
 test.after(() => server.close());
 
@@ -237,6 +248,7 @@ test("malformed IDs are refused without changing anything", async () => {
 test("DELETE removes a team that nothing uses", async () => {
   assert.deepEqual(await send("DELETE", `/${nepId}`), [204, null]);
   assert.deepEqual(teams.map((team) => team.name), ["India", "Australia"]);
+  assert.deepEqual([...transactions], ["start", "commit", "end"]);
   assert.deepEqual(await send("DELETE", `/${nepId}`), NOT_FOUND); // already gone
 });
 
@@ -248,6 +260,7 @@ test("DELETE refuses a team that a player or match uses", async () => {
   const players = "The team still has players";
   const matches = "The team is part of a match";
   assert.deepEqual(await send("DELETE", `/${indId}`), inUse({ players, matches })); // team1
+  assert.deepEqual([...transactions], ["start", "abort", "end"]); // refused, so not tried again
   assert.deepEqual(await send("DELETE", `/${ausId}`), inUse({ matches })); // team2
 
   otherQueries.push(fakeCollection(Match, [{ _id: newId(), team1: indId, team2: ausId, tossWinner: nepId }]));
@@ -260,9 +273,199 @@ test("DELETE refuses a team that a player or match uses", async () => {
   assert.deepEqual(teamQueries.writes, []);
 });
 
-test("DELETE gives 404 if somebody else deletes the team first", async () => {
-  Team.collection.deleteOne = async () => ({ acknowledged: true, deletedCount: 0 });
+test("every step of DELETE uses the same session", async () => {
+  assert.equal((await send("DELETE", `/${nepId}`))[0], 204);
+  assert.equal(transactions.sessions.length, 1);
+  const [session] = transactions.sessions;
+  const [, playerQueries, matchQueries] = otherQueries;
+  // Finding and deleting the team, then one check each.
+  for (const [queries, steps] of [[teamQueries, 2], [playerQueries, 1], [matchQueries, 1]]) {
+    assert.equal(queries.sessions.length, steps);
+    assert.ok(queries.sessions.every((used) => used === session));
+  }
+  assert.deepEqual(transactions.options, {
+    readPreference: "primary",
+    readConcern: { level: "snapshot" },
+    writeConcern: { w: "majority" },
+  });
+});
+
+const databaseError = (code, ...errorLabels) =>
+  new mongoose.mongo.MongoServerError({ message: "Lost shard-00.abc.mongodb.net", code, errorLabels });
+const TRANSIENT = "TransientTransactionError";
+
+test("the real driver tries again after a temporary error", async () => {
+  // Two temporary errors in the last step, then one while saving.
+  const realDelete = Team.collection.deleteOne;
+  let attempts = 0;
+  Team.collection.deleteOne = async (...args) => {
+    const result = await realDelete(...args);
+    attempts += 1;
+    if (attempts <= 2) throw databaseError(112, TRANSIENT);
+    return result;
+  };
+  transactions.failCommits.push(databaseError(112, TRANSIENT));
+
+  assert.deepEqual(await send("DELETE", `/${nepId}`), [204, null]);
+  assert.equal(attempts, 4);
+  assert.deepEqual([...transactions], [
+    ...["start", "abort"], // the first two errors
+    ...["start", "abort"],
+    ...["start", "commit"], // the error while saving
+    ...["start", "commit"],
+    "end",
+  ]);
+  assert.equal(teams.length, 2);
+
+  // This is the driver's own method, not a stand-in.
+  const [session] = transactions.sessions;
+  const { ClientSession } = mongoose.mongo;
+  assert.ok(session instanceof ClientSession);
+  assert.equal(session.withTransaction, ClientSession.prototype.withTransaction);
+});
+
+test("the real driver only saves again if the answer to saving was lost", async () => {
+  transactions.failCommits.push(databaseError(91, "UnknownTransactionCommitResult"));
+  assert.deepEqual(await send("DELETE", `/${nepId}`), [204, null]);
+  assert.deepEqual([...transactions], ["start", "commit", "commit", "end"]);
+  assert.deepEqual(teamQueries.writes, ["deleteOne"]);
+});
+
+test("404, 409, invalid IDs and other errors are not tried again", async () => {
+  const once = ["start", "abort", "end"];
+  for (const [id, expected] of [[newId(), 404], [indId, 409], [ausId, 409], ["bad-id", 400]]) {
+    assert.equal((await send("DELETE", `/${id}`))[0], expected);
+    assert.deepEqual(transactions.splice(0), once, String(expected));
+  }
+  Team.collection.deleteOne = async () => {
+    throw databaseError(91); // a database error without the "temporary" label
+  };
+  assert.equal((await send("DELETE", `/${nepId}`))[0], 500);
+  assert.deepEqual(transactions.splice(0), once);
+  assert.equal(teams.length, 3);
+});
+
+// Runs "action" once, straight after the next use of a collection operation.
+const afterNext = (Model, operation, action) => {
+  const real = Model.collection[operation];
+  Model.collection[operation] = async (...args) => {
+    Model.collection[operation] = real;
+    const result = await real(...args);
+    await action();
+    return result;
+  };
+};
+
+// Saves a record that uses Nepal, in the way that every endpoint must. Gives the
+// IDs of missing teams.
+const addForNepal = async (Model, doc) => {
+  let missing;
+  await inTransaction(async (session) => {
+    missing = await claimTeams([nepId], session);
+    if (missing.length === 0) await Model.collection.insertOne(doc, { session });
+  });
+  return missing;
+};
+
+test("DELETE notices a match or player added after its checks", async () => {
+  const cases = [
+    [Match, { _id: newId(), team1: nepId, team2: indId }, "matches"],
+    [Player, { _id: newId(), name: "Rohit Paudel", team: nepId }, "players"],
+  ];
+  for (const [Model, doc, field] of cases) {
+    const docs = [];
+    fakeCollection(Match, []);
+    fakeCollection(Player, []);
+    fakeCollection(Model, docs);
+    transactions.length = 0;
+
+    // Match is checked last, so at this point DELETE has found nothing.
+    afterNext(Match, "findOne", () => addForNepal(Model, doc));
+    const [status, { errors }] = await send("DELETE", `/${nepId}`);
+    assert.equal(status, 409, field);
+    assert.deepEqual(Object.keys(errors), [field]);
+    assert.equal(transactions.filter((step) => step === "start").length, 3); // it ran twice
+
+    assert.equal(teams.length, 3);
+    assert.equal(docs.length, 1);
+  }
+});
+
+test("a match cannot be added while its team is being deleted", async () => {
+  const saved = [];
+  otherQueries.pop(); // this test writes a match itself
+  fakeCollection(Match, saved);
+  let adding;
+  afterNext(Team, "deleteOne", async () => {
+    adding = addForNepal(Match, { _id: newId(), team1: nepId, team2: indId });
+    await new Promise((resolve) => setImmediate(resolve)); // it meets the delete here
+  });
+  assert.equal((await send("DELETE", `/${nepId}`))[0], 204);
+  assert.deepEqual(await adding, [nepId]); // it tried again and the team was gone
+  assert.deepEqual([teams.length, saved.length], [2, 0]);
+  assert.ok(transactions.includes("abort"));
+});
+
+test("two DELETE requests at once give 204 and 404", async () => {
+  let second;
+  afterNext(Match, "findOne", async () => {
+    second = await send("DELETE", `/${nepId}`);
+  });
   assert.deepEqual(await send("DELETE", `/${nepId}`), NOT_FOUND);
+  assert.deepEqual(second, [204, null]);
+  assert.equal(teams.length, 2);
+});
+
+test("claimTeams changes only the hidden version, and names missing teams", async () => {
+  const before = teams.map((team) => ({ ...team }));
+  const unknown = newId();
+  const missing = await inTransaction((session) => claimTeams([indId, unknown, ausId], session));
+  assert.deepEqual(missing, [unknown]);
+  assert.deepEqual(teams, before.map((team) => ({ ...team, __v: team._id === nepId ? 0 : 1 })));
+  assert.ok(teamQueries.sessions.every((used) => used === transactions.sessions[0]));
+
+  // If the caller then stops, the version numbers go back as well.
+  const stop = new Error("stop");
+  await assert.rejects(
+    inTransaction(async (session) => {
+      await claimTeams([nepId], session);
+      throw stop;
+    }),
+    stop
+  );
+  assert.equal(teams[2].__v, 0);
+});
+
+test("a failed transaction deletes nothing and gives a safe 500", async () => {
+  const FAILED = [500, { message: "Something went wrong. Please try again later." }];
+  const secret = "Lost shard-00.abc.mongodb.net";
+
+  const before = teams.map((team) => ({ ...team }));
+  transactions.failCommits.push(databaseError(91));
+  assert.deepEqual(await send("DELETE", `/${nepId}`), FAILED);
+  assert.deepEqual(transactions.splice(0), ["start", "commit", "end"]);
+
+  // The delete itself fails after it has been made.
+  afterNext(Team, "deleteOne", () => {
+    throw new Error(secret);
+  });
+  assert.deepEqual(await send("DELETE", `/${nepId}`), FAILED);
+  assert.deepEqual(transactions.splice(0), ["start", "abort", "end"]);
+  assert.deepEqual(teamQueries.writes, ["deleteOne", "deleteOne"]); // both were undone
+
+  const { startSession } = mongoose.connection;
+  mongoose.connection.startSession = async () => {
+    throw new Error(secret);
+  };
+  assert.deepEqual(await send("DELETE", `/${nepId}`), FAILED);
+
+  assert.deepEqual(teams, before);
+  assert.equal(logged.length, 3);
+  assert.doesNotMatch(logged.join(), /Lost|mongodb\.net/);
+
+  // Nothing is left locked, so a later request works.
+  mongoose.connection.startSession = startSession;
+  assert.deepEqual(await send("DELETE", `/${nepId}`), [204, null]);
 });
 
 test("database failures return a safe 500, and a failed check deletes nothing", async () => {
