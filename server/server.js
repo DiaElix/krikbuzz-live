@@ -1,6 +1,8 @@
 
 require("dotenv").config();
 
+const http = require("node:http");
+const { once } = require("node:events");
 const express = require("express");
 const cors = require("cors");
 const connectDB = require("./config/db");
@@ -73,9 +75,15 @@ const startServer = async () => {
 
     const PORT = process.env.PORT || 5000;
 
-    app.listen(PORT, () => {
-      console.log(`Krikbuzz Live server running on port ${PORT}`);
+    const server = http.createServer(app);
+    server.listen(PORT);
+    // Waits for the port to open. Throws if it cannot, for example because another
+    // program is using it. Anything that needs a running server belongs after this.
+    await once(server, "listening");
+    server.on("error", (error) => {
+      console.error("Server error:", redact(error.message));
     });
+    console.log(`Krikbuzz Live server running on port ${PORT}`);
   } catch (error) {
     console.error("Server startup failed:", redact(error.message));
     process.exit(1);

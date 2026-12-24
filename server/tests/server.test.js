@@ -1,7 +1,8 @@
 require("./setup");
 const test = require("node:test");
 const assert = require("node:assert");
-const express = require("express");
+const net = require("node:net");
+const { once } = require("node:events");
 const mongoose = require("mongoose");
 const User = require("../models/User");
 const Team = require("../models/Team");
@@ -70,13 +71,81 @@ test("db name is opt-in; server starts and answers", async () => {
   ]);
 });
 
+const nextTurn = () => new Promise((resolve) => setImmediate(resolve));
+
+// Starts server.js again with a pretend database that is ready at once.
+const startAgain = () => {
+  mongoose.connect = async () => {};
+  for (const Model of [User, Team]) Model.init = async () => {};
+  delete require.cache[require.resolve("../server")];
+  require("../server");
+};
+
+// Collects what is logged instead of showing it. dotenv also writes a notice to
+// console.error, so only the server's own errors are kept.
+const captureLogs = (t) => {
+  const logs = { log: [], error: [] };
+  for (const [name, lines] of Object.entries(logs)) {
+    t.mock.method(console, name, (...args) => {
+      const line = args.join(" ");
+      if (name === "log" || line.startsWith("Server")) lines.push(line);
+    });
+  }
+  return logs;
+};
+const RUNNING = /server running/;
+
+test("a port that is already in use stops the server with a clear error", async (t) => {
+  const other = net.createServer().listen(0); // 0 = any free port
+  await once(other, "listening");
+  t.after(() => other.close());
+
+  process.env.PORT = String(other.address().port);
+  const logs = captureLogs(t);
+  const exitCode = new Promise((resolve, reject) => {
+    t.mock.method(process, "exit", resolve);
+    setTimeout(() => reject(new Error("The server did not stop")), 2000).unref();
+  });
+  startAgain();
+
+  assert.equal(await exitCode, 1);
+  assert.equal(logs.error.length, 1);
+  assert.match(logs.error[0], /^Server startup failed: .*EADDRINUSE/);
+  assert.doesNotMatch(logs.log.join("\n"), RUNNING);
+});
+
+test("the server reports that it is running only once it is listening", async (t) => {
+  // Notes the server instead of opening a port, so the test decides what happens.
+  let server;
+  t.mock.method(net.Server.prototype, "listen", function () {
+    server = this;
+    return this;
+  });
+  const exit = t.mock.method(process, "exit", () => {});
+  const logs = captureLogs(t);
+  startAgain();
+  await nextTurn();
+  assert.ok(server);
+  assert.doesNotMatch(logs.log.join("\n"), RUNNING);
+
+  server.emit("listening");
+  await nextTurn();
+  assert.match(logs.log.at(-1), RUNNING);
+
+  // A later problem is logged safely, and does not stop the server.
+  server.emit("error", new Error("Lost mongodb://admin:hunter22@db.invalid"));
+  assert.equal(logs.error.length, 1);
+  assert.match(logs.error[0], /^Server error: /);
+  assert.doesNotMatch(logs.error[0], /hunter22/);
+  assert.equal(exit.mock.callCount(), 0);
+});
+
 // Holds back one index at a time while the other is ready at once. No timers are
 // needed: with these stand-ins, startup never waits for anything outside this
 // process, so by the next setImmediate it has gone as far as it can.
 for (const [slow, ready] of [[User, Team], [Team, User]]) {
   test(`the server does not listen until the ${slow.modelName} index is ready`, async (t) => {
     mongoose.connect = async () => {};
-    const nextTurn = () => new Promise((resolve) => setImmediate(resolve));
 
     let release;
     const held = new Promise((resolve) => {
@@ -86,7 +155,7 @@ for (const [slow, ready] of [[User, Team], [Team, User]]) {
     ready.init = async () => {};
 
     // Notes the call instead of opening a port.
-    const listen = t.mock.method(express.application, "listen", () => {});
+    const listen = t.mock.method(net.Server.prototype, "listen", () => {});
     delete require.cache[require.resolve("../server")]; // so that it starts again
     require("../server");
 
