@@ -99,6 +99,132 @@ const findWriteStage = (value) => {
   return undefined;
 };
 
+// The type that MongoDB would give a value. It stores whole numbers as "int".
+const typeOf = (value) => {
+  if (value === undefined) return "missing";
+  if (value === null) return "null";
+  if (typeof value === "number") {
+    const isInt = Number.isInteger(value) && !Object.is(value, -0) && Math.abs(value) < 2 ** 31;
+    return isInt ? "int" : "double";
+  }
+  if (typeof value === "boolean") return "bool";
+  if (Array.isArray(value)) return "array";
+  if (value instanceof Date) return "date";
+  if (value instanceof mongoose.Types.ObjectId) return "objectId";
+  return typeof value; // "string" or "object"
+};
+const isEqual = (a, b) => {
+  if (a === b) return true;
+  const type = typeOf(a);
+  if (type !== typeOf(b)) return false;
+  return type === "objectId" ? a.equals(b) : String(a) === String(b);
+};
+const unsupportedAggregation = () =>
+  new Error("fakeCollection does not support this aggregation");
+
+// What each instruction of an aggregation does with "given". "value" works out a part of it,
+// and "typed" also refuses a result of another type. MongoDB would refuse those too, or
+// order them by type. Only what the simulator uses is supported.
+const OPERATORS = {
+  $literal: (given) => given,
+  $type: (given, value) => typeOf(value(given)),
+  $toString: (given, value, typed) => String(typed(given, "int")),
+  $concat: (given, value, typed) => given.map((part) => typed(part, "string")).join(""),
+  $cond: ([condition, yes, no], value) => value(value(condition) ? yes : no),
+  $and: (given, value) => given.every((part) => value(part)),
+  $eq: ([a, b], value) => isEqual(value(a), value(b)),
+  $gte: ([a, b], value, typed) => typed(a, "int") >= typed(b, "int"),
+  $lt: ([a, b], value, typed) => typed(a, "int") < typed(b, "int"),
+  $in: ([part, list], value, typed) => {
+    const wanted = value(part);
+    return typed(list, "array").some((item) => isEqual(item, wanted));
+  },
+  $indexOfArray: ([list, part], value, typed) => {
+    const wanted = value(part);
+    return typed(list, "array").findIndex((item) => isEqual(item, wanted));
+  },
+  $substrCP: ([text, start, length], value, typed) => {
+    const from = typed(start, "int");
+    return typed(text, "string").slice(from, from + typed(length, "int"));
+  },
+  $switch: ({ branches, default: other }, value) => {
+    const found = branches.find((branch) => value(branch.case));
+    return value(found ? found.then : other);
+  },
+  $let: ({ vars, in: inner }, value) => {
+    const names = Object.entries(vars).map(([name, part]) => [name, value(part)]);
+    return value(inner, Object.fromEntries(names));
+  },
+  $reduce: ({ input, initialValue, in: inner }, value, typed) =>
+    typed(input, "array").reduce(
+      (total, item) => value(inner, { value: total, this: item }),
+      value(initialValue)
+    ),
+};
+
+// A list of plain values is the same for every record, so it is looked through only once.
+const plainLists = new WeakMap();
+const isPlainList = (list) => {
+  if (!plainLists.has(list)) {
+    const isPlain = (item) =>
+      typeof item === "string"
+        ? !item.startsWith("$")
+        : !["missing", "object", "array"].includes(typeOf(item));
+    plainLists.set(list, list.every(isPlain));
+  }
+  return plainLists.get(list);
+};
+
+// Works out one part of an aggregation, such as { $concat: ["a", "$name"] }. "doc" is the
+// record, and "vars" holds the values of names such as "$$this".
+const evaluate = (part, doc, vars = {}) => {
+  if (typeof part === "string" && part.startsWith("$")) {
+    const isVariable = part.startsWith("$$");
+    const name = part.slice(isVariable ? 2 : 1);
+    if (name.includes(".") || (isVariable && !Object.hasOwn(vars, name))) {
+      throw unsupportedAggregation();
+    }
+    return (isVariable ? vars : doc)[name];
+  }
+  // As in MongoDB, a missing field in a list becomes null.
+  if (Array.isArray(part)) {
+    if (isPlainList(part)) return part;
+    return part.map((item) => evaluate(item, doc, vars) ?? null);
+  }
+  if (typeOf(part) !== "object") return part;
+
+  const [[name, given], ...others] = Object.entries(part);
+  if (others.length > 0 || !Object.hasOwn(OPERATORS, name)) throw unsupportedAggregation();
+  const value = (inner, more) => evaluate(inner, doc, more ? { ...vars, ...more } : vars);
+  const typed = (inner, type) => {
+    const result = value(inner);
+    if (typeOf(result) !== type) throw unsupportedAggregation();
+    return result;
+  };
+  return OPERATORS[name](given, value, typed);
+};
+
+// The stages of an aggregation that follow its $match.
+const STAGES = {
+  $sort: (docs, order) => sorted(docs, order),
+  $project: (docs, { _id, ...fields }) => {
+    if (_id !== 0) throw unsupportedAggregation();
+    return docs.map((doc) =>
+      Object.fromEntries(Object.entries(fields).map(([name, part]) => [name, evaluate(part, doc)]))
+    );
+  },
+  // Only one group with everything in it. As in MongoDB, there is none without records.
+  $group: (docs, { _id, ...fields }) => {
+    const lists = Object.entries(fields);
+    if (_id !== null || lists.some(([, part]) => Object.keys(part).join() !== "$push")) {
+      throw unsupportedAggregation();
+    }
+    if (docs.length === 0) return [];
+    const collect = ([name, { $push }]) => [name, docs.map((doc) => evaluate($push, doc))];
+    return [{ _id, ...Object.fromEntries(lists.map(collect)) }];
+  },
+};
+
 // Every collection in use: Model -> { docs, versions, holders, uniqueKeys, adding }.
 // "versions" counts the changes to each record, and "holders" says which transaction is
 // changing it. "uniqueKeys" lists the fields of each unique index, and "adding" says
@@ -387,7 +513,7 @@ const fakeCollection = (Model, docs, { unique, uniqueKeys = [], indexes = [] } =
     if (!allIndexes) throw new MongoServerError({ message: "ns does not exist", code: 26 });
     return allIndexes.map((index) => ({ ...index }));
   };
-  // Finds values that several records share. This is the only aggregation supported.
+  // Finds values that several records share.
   const findShared = (fields) => {
     const counts = new Map();
     for (const doc of docs) {
@@ -396,7 +522,21 @@ const fakeCollection = (Model, docs, { unique, uniqueKeys = [], indexes = [] } =
     }
     return [...counts].filter(([, count]) => count > 1).map(([_id, count]) => ({ _id, count }));
   };
-  Model.collection.aggregate = (pipeline) => {
+  // Reads the records that a filter finds, and changes them with STAGES. A filter that
+  // finds everything is refused, because the app never needs that.
+  const readStages = ([{ $match }, ...stages], options) =>
+    run(options, (transaction, view) => {
+      // Texts are compared exactly here, so other rules cannot be imitated.
+      if (options?.collation?.locale !== "simple") throw unsupportedAggregation();
+      queries.push($match);
+      return stages.reduce((docs, stage) => {
+        const [[name, given], ...others] = Object.entries(stage);
+        if (others.length > 0 || !Object.hasOwn(STAGES, name)) throw unsupportedAggregation();
+        return STAGES[name](docs, given);
+      }, view.filter((doc) => matches(doc, $match)));
+    });
+  // Supports only these two kinds of aggregation.
+  Model.collection.aggregate = (pipeline, options) => {
     const writeStage = findWriteStage(pipeline);
     if (writeStage) {
       queries.writes.push(`aggregate ${writeStage}`);
@@ -404,6 +544,8 @@ const fakeCollection = (Model, docs, { unique, uniqueKeys = [], indexes = [] } =
     }
     return {
       toArray: async () => {
+        const filter = pipeline[0]?.$match ?? {};
+        if (Object.keys(filter).length > 0) return readStages(pipeline, options);
         const fields = Object.keys(pipeline[0]?.$group?._id ?? {});
         const supported = [
           {
@@ -416,7 +558,7 @@ const fakeCollection = (Model, docs, { unique, uniqueKeys = [], indexes = [] } =
           { $limit: 1 },
         ];
         if (fields.length === 0 || !isDeepStrictEqual(pipeline, supported)) {
-          throw new Error("fakeCollection does not support this aggregation");
+          throw unsupportedAggregation();
         }
         return findShared(fields).slice(0, 1);
       },

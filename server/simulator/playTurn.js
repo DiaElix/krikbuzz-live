@@ -208,7 +208,7 @@ const stateAtStart = (innings, target) =>
     target,
   });
 
-// Only these are loaded. All deliveries are read again for every ball, so this saves traffic.
+// Only these are compared. All deliveries are checked again for every ball.
 const BALL_FIELDS = ["runs", "extras", "extraType", "wicketType", "dismissedPlayer"];
 const PLACE_FIELDS = ["overNumber", "ballNumber", "batter", "nonStriker", "bowler"];
 const FLAG_FIELDS = ["isWicket", "isLegalDelivery"];
@@ -242,12 +242,162 @@ const replay = (state, deliveries, firstSequence) => {
   return state;
 };
 
+// ---- Loading the deliveries ----
+
+// The full records of a match. Reading them for every ball is a lot of traffic, so this is
+// done only if loadShort cannot help.
+const loadFull = (match, allInnings, session) =>
+  Delivery.find({ match })
+    .select(["innings", "sequence", ...REPLAY_FIELDS])
+    .sort({ sequence: 1 })
+    .session(session)
+    .lean();
+
+// The same deliveries as one short text, which MongoDB makes. For each ball it holds the
+// sequence, ":", one character for each other field, and ",". For example:
+//   12:1510M01GYYYFT,
+//
+// Each character stands for exactly one value of one type. Anything else becomes "!", which
+// is never accepted: a missing field, 1 stored as a decimal type, or an unknown player. So
+// damage cannot look like a correct ball.
+const CHARACTERS = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ";
+const NUMBER_FIELDS = ["overNumber", "ballNumber", "runs", "extras"]; // 0 to 35
+const CHOICE_FIELDS = ["innings", ...PLAYER_FIELDS, "extraType", "wicketType"];
+const SHORT_BALL = /^([1-9]\d{0,5}):([0-9A-Z]{4})([0-9A-Z]{7})([TF]{2})$/;
+const EXTRA_TYPES = ["wide", "noBall", "bye", "legBye"];
+const WICKET_TYPES = ["bowled", "caught", "lbw", "stumped", "hitWicket", "runOut"];
+
+// Every value that CHOICE_FIELDS may have. A value's place here is its character. There may
+// be 36, and 35 are in use in the second innings. With more, its balls would all need the
+// full records: still correct, but with much more traffic. A test fails if that happens.
+const choicesFor = (allInnings) => [
+  ...[...NAMES.keys()].map((id) => new mongoose.Types.ObjectId(id)),
+  ...allInnings.map(({ _id }) => _id),
+  ...EXTRA_TYPES,
+  ...WICKET_TYPES,
+  null,
+];
+
+// The parts of MongoDB's instructions. "$$this" is the field's value.
+const isType = (...types) => ({ $in: [{ $type: "$$this" }, types] });
+const joined = (fields, character) => ({
+  $reduce: {
+    input: fields.map((field) => `$${field}`),
+    initialValue: "",
+    in: { $concat: ["$$value", character] },
+  },
+});
+const numberCharacter = {
+  $cond: [
+    { $and: [isType("int"), { $gte: ["$$this", 0] }, { $lt: ["$$this", CHARACTERS.length] }] },
+    { $substrCP: [CHARACTERS, "$$this", 1] },
+    "!",
+  ],
+};
+// The type is checked first, because MongoDB also finds a text of another type.
+const choiceCharacter = {
+  $let: {
+    vars: {
+      place: {
+        $cond: [
+          isType("objectId", "string", "null"),
+          { $indexOfArray: ["$$choices", "$$this"] },
+          -1,
+        ],
+      },
+    },
+    in: { $cond: [{ $gte: ["$$place", 0] }, { $substrCP: [CHARACTERS, "$$place", 1] }, "!"] },
+  },
+};
+const flagCharacter = {
+  $switch: {
+    branches: [
+      { case: { $eq: ["$$this", true] }, then: "T" },
+      { case: { $eq: ["$$this", false] }, then: "F" },
+    ],
+    default: "!",
+  },
+};
+const shortBall = {
+  $concat: [
+    { $cond: [{ $eq: [{ $type: "$sequence" }, "int"] }, { $toString: "$sequence" }, "!"] },
+    ":",
+    // Inside a list, a missing field would look like null.
+    {
+      $cond: [
+        { $in: ["missing", CHOICE_FIELDS.map((field) => ({ $type: `$${field}` }))] },
+        "!",
+        "",
+      ],
+    },
+    joined(NUMBER_FIELDS, numberCharacter),
+    joined(CHOICE_FIELDS, choiceCharacter),
+    joined(FLAG_FIELDS, flagCharacter),
+    ",",
+  ],
+};
+
+// Returns the deliveries as loadFull would, or null if any character is not right.
+const readShort = (text, choices) => {
+  if (typeof text !== "string" || !text.endsWith(",")) return null;
+  const deliveries = [];
+  for (const short of text.slice(0, -1).split(",")) {
+    const parts = SHORT_BALL.exec(short);
+    if (!parts) return null;
+    const [, sequence, numbers, places, flags] = parts;
+    const ball = { sequence: Number(sequence) };
+    NUMBER_FIELDS.forEach((field, i) => (ball[field] = CHARACTERS.indexOf(numbers[i])));
+    for (const [i, field] of CHOICE_FIELDS.entries()) {
+      const place = CHARACTERS.indexOf(places[i]);
+      if (place >= choices.length) return null;
+      ball[field] = choices[place];
+    }
+    FLAG_FIELDS.forEach((field, i) => (ball[field] = flags[i] === "T"));
+    deliveries.push(ball);
+  }
+  return deliveries;
+};
+
+// Returns null if the full records are needed.
+//
+// $literal, because a damaged innings ID such as "$innings" would otherwise be an instruction
+// that fits every ball. The simple collation compares texts exactly, whatever the collection's
+// own rules are, so that "Wide" is never taken for "wide".
+const loadShort = async (match, allInnings, session) => {
+  const choices = choicesFor(allInnings);
+  if (choices.length > CHARACTERS.length) return null;
+  const [found] = await Delivery.aggregate([
+    { $match: { match } },
+    { $sort: { sequence: 1 } },
+    {
+      $project: {
+        _id: 0,
+        ball: { $let: { vars: { choices: { $literal: choices } }, in: shortBall } },
+      },
+    },
+    { $group: { _id: null, balls: { $push: "$ball" } } },
+    {
+      $project: {
+        _id: 0,
+        text: {
+          $reduce: { input: "$balls", initialValue: "", in: { $concat: ["$$value", "$$this"] } },
+        },
+      },
+    },
+  ])
+    .collation({ locale: "simple" })
+    .session(session);
+  return readShort(found?.text, choices);
+};
+
+// ---- Checking the scores ----
+
 // Works out the scores of a match from its deliveries, and stops if anything disagrees
 // with what was saved. "ballsSaved" is how many deliveries there must be, and
 // "inningsOver" is how many innings must be over. The first innings is checked during the
 // second too, because its score is the target. Records are read with lean(), as Mongoose
-// would otherwise fill in missing fields and hide the damage.
-const checkScores = async ({ _id, currentInnings }, ballsSaved, inningsOver, session) => {
+// would otherwise fill in missing fields and hide the damage. Returns null if "load" does.
+const checkWith = async (load, { _id, currentInnings }, ballsSaved, inningsOver, session) => {
   const allInnings = await Innings.find({ match: _id })
     .sort({ inningsNumber: 1 })
     .session(session)
@@ -257,11 +407,8 @@ const checkScores = async ({ _id, currentInnings }, ballsSaved, inningsOver, ses
     (expected) => expected.length === currentInnings && isDeepStrictEqual(numbers, expected)
   );
   stopIf(!isExpected, "The scores are damaged: the match has the wrong innings");
-  const deliveries = await Delivery.find({ match: _id })
-    .select(["innings", "sequence", ...REPLAY_FIELDS])
-    .sort({ sequence: 1 })
-    .session(session)
-    .lean();
+  const deliveries = await load(_id, allInnings, session);
+  if (!deliveries) return null;
 
   let state;
   let sequence = 1;
@@ -292,6 +439,19 @@ const checkScores = async ({ _id, currentInnings }, ballsSaved, inningsOver, ses
   const isCounted = sequence - 1 === ballsSaved && deliveries.length === ballsSaved;
   stopIf(!isCounted, "The scores are damaged: the number of deliveries is wrong");
   return { allInnings, state };
+};
+
+// The short text can only show that everything is right. If it does not, the full records
+// decide, so only they can stop the simulator. Other errors, such as a lost connection, are
+// not a reason to read again: the whole turn must fail.
+const checkScores = async (...details) => {
+  try {
+    const checked = await checkWith(loadShort, ...details);
+    if (checked) return checked;
+  } catch (error) {
+    if (!(error instanceof SimulatorError)) throw error;
+  }
+  return checkWith(loadFull, ...details);
 };
 
 // Loads the live match. Documents made with hydrate() do not remember the session, so

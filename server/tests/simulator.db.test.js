@@ -83,6 +83,7 @@ const openApp = (name, options) => {
 //   commit, at      when it asked MongoDB to save a ball, and when MongoDB confirmed it
 //                   or this process gave up
 //   signalAt        when the shutdown began
+//   fullAt          when a turn asked for the full records of the deliveries
 const runServer = () => {
   const tell = (message) => process.connected && process.send(message);
   mongoose.connect = async () => {
@@ -130,9 +131,12 @@ const runServer = () => {
 // Only the commits of balls. Other transactions just read.
 const reportCommits = (client, tell) => {
   const balls = new Map(); // transaction -> number of the ball
+  const turns = new Set(); // the transactions that claimed the simulation record
   const commits = new Set();
   const keyOf = ({ lsid, txnNumber }) => `${lsid?.id.toString("hex")} ${txnNumber}`;
   client.on("commandStarted", ({ requestId, commandName, command }) => {
+    if (command.findAndModify === "simulations") turns.add(keyOf(command));
+    if (command.find === "deliveries" && turns.has(keyOf(command))) tell({ fullAt: Date.now() });
     if (command.insert === "deliveries") balls.set(keyOf(command), command.documents[0].sequence);
     if (commandName !== "commitTransaction" || !balls.has(keyOf(command))) return;
     commits.add(requestId);
@@ -163,7 +167,7 @@ const startServer = ({ waits = false } = {}) => {
   child.on("message", ({ played, commit, at, ...others }) => {
     if (played) state.played.push(played);
     if (commit) state[commit].push(at);
-    Object.assign(state, others); // address and port, or signalAt
+    Object.assign(state, others); // address and port, signalAt or fullAt
   });
   state.ended = new Promise((resolve) => {
     child.once("exit", (code) => {
@@ -218,7 +222,7 @@ function defineTests() {
   const withDatabase = async (t, work, { isPrepared = true } = {}) => {
     const name = `simtest_${newId()}`;
     assert.ok(!(await databaseNames()).includes(name));
-    await openApp(name, { autoCreate: false, autoIndex: false });
+    await openApp(name, { autoCreate: false, autoIndex: false, monitorCommands: true });
     created.push(name);
     const db = control.db(name);
     try {
@@ -303,6 +307,7 @@ function defineTests() {
     return seed / 2147483648;
   };
   const CAUGHT = () => 0.963; // always a catch, so an innings has 10 balls
+  const SINGLE = () => 0.5; // always one run, so an innings has 120 balls
   // Plays without waiting: the time that playTurn sees moves on by 2.5 s for each turn.
   const fastPlayer = (random) => {
     let time = Date.now() + 1000;
@@ -313,6 +318,33 @@ function defineTests() {
       },
       again: () => playTurn({ clock: () => time, random }),
     };
+  };
+
+  // Stores the over of ball 1 as a decimal type. The simulator accepts that, but the short
+  // text cannot show it. So every later turn of the match needs the full records.
+  const needFullRecords = async (db) => {
+    const change = [{ $set: { overNumber: { $toDouble: "$overNumber" } } }];
+    const { modifiedCount } = await db.collection("deliveries").updateOne({ sequence: 1 }, change);
+    assert.equal(modifiedCount, 1);
+  };
+  // Counts the commands that "work" sends to MongoDB, and how often it read the deliveries
+  // as a short text and as full records.
+  const countCommands = async (work) => {
+    const counts = {};
+    const reads = { short: 0, full: 0 };
+    const count = ({ commandName, command }) => {
+      counts[commandName] = (counts[commandName] ?? 0) + 1;
+      if (command.aggregate === "deliveries") reads.short++;
+      if (command.find === "deliveries") reads.full++;
+    };
+    const client = mongoose.connection.getClient();
+    client.on("commandStarted", count);
+    try {
+      await work();
+      return { counts, reads };
+    } finally {
+      client.off("commandStarted", count);
+    }
   };
 
   // Fails, and so never passes, if the condition does not come true in time.
@@ -378,23 +410,27 @@ function defineTests() {
     withDatabase(t, async (db) => {
       const player = fastPlayer(seeded(3));
       let finished;
-      for (let done = 0; done < 2; ) {
-        const turn = await player.next();
-        assert.ok(turn);
-        if (!turn.isMatchOver) continue;
-        done++;
-        if (done === 1) {
-          const [match] = (await checkScores(db)).matches;
-          finished = { id: match._id, stored: await readMatch(db, match._id) };
+      const { reads } = await countCommands(async () => {
+        for (let done = 0; done < 2; ) {
+          const turn = await player.next();
+          assert.ok(turn);
+          if (!turn.isMatchOver) continue;
+          done++;
+          if (done === 1) {
+            const [match] = (await checkScores(db)).matches;
+            finished = { id: match._id, stored: await readMatch(db, match._id) };
+          }
         }
-      }
-      for (let ball = 0; ball < 5; ball++) await player.next();
+        for (let ball = 0; ball < 5; ball++) await player.next();
+      });
       const { matches, balls } = await checkScores(db);
       assert.equal(matches.length, 3);
       assert.equal((await simulationOf(db)).turn, balls);
       assert.deepEqual(await readMatch(db, finished.id), finished.stored);
       const results = matches.map(({ result }) => result);
       assert.match(results[0], /won by|tied/);
+      // Normal matches are checked with the short text only. The very first turn checks nothing.
+      assert.deepEqual(reads, { short: balls - 1, full: 0 });
       t.diagnostic(`${balls} balls, results: ${results.slice(0, 2).join("; ")}`);
     }));
   const readMatch = async (db, _id) => {
@@ -445,67 +481,294 @@ function defineTests() {
 
   // ---- Failures ----
 
-  // What an ordinary turn sends, as [command, how many].
-  const COMMANDS = { findAndModify: 2, find: 2, insert: 2, update: 2, commitTransaction: 1 };
+  // What each kind of turn sends, as [command, how many], and how to prepare it.
+  const WRITES = { insert: 2, update: 2, commitTransaction: 1 };
+  const KINDS = {
+    "an ordinary turn": {
+      commands: { findAndModify: 2, find: 1, aggregate: 1, ...WRITES },
+      prepareTurn: async () => {},
+    },
+    "a turn that needs the full records": {
+      commands: { findAndModify: 2, find: 3, aggregate: 1, ...WRITES },
+      prepareTurn: needFullRecords,
+    },
+  };
+  const checkCommands = async (player, commands) =>
+    assert.deepEqual((await countCommands(() => player.next())).counts, commands);
 
-  test("a failed command saves nothing, and the next turn continues", { skip }, (t) =>
-    withDatabase(t, async (db) => {
-      const player = fastPlayer(CAUGHT);
-      await player.next();
-      let turns = 1;
-      for (const [command, times] of Object.entries(COMMANDS)) {
-        for (let skipped = 0; skipped < times; skipped++) {
-          const label = `${command} ${skipped + 1}`;
-          const before = await readAll(db);
-          // 8000 is not an error that the driver tries again.
-          const mode = skipped > 0 ? { skip: skipped } : "alwaysOn";
-          await setFailure(mode, { failCommands: [command], errorCode: 8000 });
-          await assert.rejects(player.next(), { code: 8000 }, label);
-          await setFailure("off");
-          assert.deepEqual(await readAll(db), before, `${label}: something was saved`);
-          assert.equal((await player.again()).turn, ++turns, label);
+  for (const [kind, { commands, prepareTurn }] of Object.entries(KINDS)) {
+    test(`a failed command of ${kind} saves nothing, and the next turn continues`, { skip }, (t) =>
+      withDatabase(t, async (db) => {
+        const player = fastPlayer(SINGLE);
+        await player.next();
+        await prepareTurn(db);
+        await checkCommands(player, commands);
+        let turns = 2;
+        for (const [command, times] of Object.entries(commands)) {
+          for (let skipped = 0; skipped < times; skipped++) {
+            const label = `${command} ${skipped + 1}`;
+            const before = await readAll(db);
+            // 8000 is not an error that the driver tries again.
+            const mode = skipped > 0 ? { skip: skipped } : "alwaysOn";
+            await setFailure(mode, { failCommands: [command], errorCode: 8000 });
+            await assert.rejects(player.next(), { code: 8000 }, label);
+            await setFailure("off");
+            assert.deepEqual(await readAll(db), before, `${label}: something was saved`);
+            assert.equal((await player.again()).turn, ++turns, label);
+          }
         }
-      }
-      assert.equal((await checkScores(db)).balls, turns);
-    }));
+        assert.equal((await checkScores(db)).balls, turns);
+      }));
 
-  test("a temporary error at any command saves exactly one ball", { skip }, (t) =>
+    test(`a temporary error at any command of ${kind} saves exactly one ball`, { skip }, (t) =>
+      withDatabase(t, async (db) => {
+        const player = fastPlayer(SINGLE);
+        await player.next();
+        await prepareTurn(db);
+        await checkCommands(player, commands);
+        let turns = 2;
+        const failures = [
+          { errorCode: 112, errorLabels: ["TransientTransactionError"] },
+          { closeConnection: true },
+        ];
+        for (const [command, times] of Object.entries(commands)) {
+          for (let round = 0; round < times * failures.length; round++) {
+            const data = { failCommands: [command], ...failures[round % failures.length] };
+            await setFailure({ times: 1 }, data);
+            const turn = await player.next();
+            assert.equal(turn?.turn, ++turns, `${command} ${JSON.stringify(data)}`);
+            await setFailure("off");
+          }
+        }
+        assert.equal((await checkScores(db)).balls, turns);
+      }));
+
+    test(`a commit of ${kind} whose result is unknown is saved once`, { skip }, (t) =>
+      withDatabase(t, async (db) => {
+        const player = fastPlayer(SINGLE);
+        await player.next();
+        await prepareTurn(db);
+        // MongoDB saves the ball, but answers that it is not sure, twice.
+        await setFailure(
+          { times: 2 },
+          {
+            failCommands: ["commitTransaction"],
+            writeConcernError: { code: 91, errmsg: "Replication is being shut down" },
+          }
+        );
+        assert.equal((await player.next()).turn, 2);
+        assert.equal(await player.again(), null);
+        assert.equal((await player.next()).turn, 3);
+        assert.equal((await checkScores(db)).balls, 3);
+      }));
+
+    test(`a commit of ${kind} that fails without a clear answer is never repeated`, { skip }, (t) =>
+      withDatabase(t, async (db) => {
+        const player = fastPlayer(SINGLE);
+        await player.next();
+        await prepareTurn(db);
+        const ballsNow = () => db.collection("deliveries").countDocuments();
+        // Saved, but MongoDB reports a problem that the driver does not try again.
+        const unsatisfiable = { code: 100, errmsg: "Not enough servers" };
+        const fail = { failCommands: ["commitTransaction"] };
+        await setFailure({ times: 1 }, { ...fail, writeConcernError: unsatisfiable });
+        await assert.rejects(player.next());
+        assert.equal(await ballsNow(), 2);
+        assert.equal(await player.again(), null); // the ball is there, so none is due
+        assert.equal((await player.next()).sequence, 3);
+        // Not saved, and the answer does not say so.
+        const errorLabels = ["UnknownTransactionCommitResult"];
+        const before = await readAll(db);
+        await setFailure({ times: 1 }, { ...fail, errorCode: 50, errorLabels });
+        await assert.rejects(player.next());
+        await setFailure("off");
+        assert.deepEqual(await readAll(db), before);
+        assert.equal((await player.again()).sequence, 4);
+        assert.equal((await checkScores(db)).balls, 4);
+      }));
+  }
+
+  // The outcome of a turn, and the same turn as it was before the short text: every ball is
+  // checked with the full records.
+  const outcome = (player) =>
+    player.next().then(
+      ({ sequence }) => `saved ball ${sequence}`,
+      (error) => `${error.name}: ${error.message}`
+    );
+  const outcomeOfFull = async (player) => {
+    const { aggregate } = Delivery;
+    Delivery.aggregate = () => ({ collation: () => ({ session: async () => [] }) });
+    return outcome(player).finally(() => (Delivery.aggregate = aggregate));
+  };
+
+  test("any stored value gives the same result as the full records", { skip }, (t) =>
     withDatabase(t, async (db) => {
       const player = fastPlayer(CAUGHT);
-      await player.next();
-      let turns = 1;
-      const failures = [
-        { errorCode: 112, errorLabels: ["TransientTransactionError"] },
-        { closeConnection: true },
+      const [batter] = DEMO_TEAMS[0].record.players;
+      for (let ball = 0; ball < 14; ball++) await player.next(); // in the second innings
+      const names = ["matches", "innings", "deliveries", "commentaries", "simulations"];
+      const saved = {};
+      for (const name of names) {
+        saved[name] = await db.collection(name).find({}, { promoteValues: false }).toArray();
+      }
+      // A turn that stops must save nothing, so then only the changed ball is put back. If
+      // anything else was saved, the comparison at the end finds it.
+      const damaged = saved.deliveries.find(({ sequence }) => Number(sequence) === 12);
+      const restore = async (isSaved) => {
+        if (!isSaved) {
+          await db.collection("deliveries").replaceOne({ _id: damaged._id }, damaged);
+          return;
+        }
+        for (const name of names) {
+          await db.collection(name).deleteMany({});
+          await db.collection(name).insertMany(saved[name]);
+        }
+      };
+      const stored = await readAll(db);
+      const [{ innings }] = await read(db, "deliveries");
+      const values = [
+        ...[undefined, null, true, "", "x", "wide", "caught", [1], { a: 1 }, new Date(0)],
+        ...[0, 1, 36, new BSON.Double(1), new BSON.Double(1.5), new BSON.Double(-0)],
+        ...[BSON.Long.fromNumber(1), BSON.Decimal128.fromString("1"), new BSON.BSONSymbol("wide")],
+        ...[newId(), new mongoose.Types.ObjectId(batter), innings],
       ];
-      for (const [command, times] of Object.entries(COMMANDS)) {
-        for (let round = 0; round < times * failures.length; round++) {
-          const data = { failCommands: [command], ...failures[round % failures.length] };
-          await setFailure({ times: 1 }, data);
-          const turn = await player.next();
-          assert.equal(turn?.turn, ++turns, `${command} ${JSON.stringify(data)}`);
-          await setFailure("off");
+      const results = { saved: 0, stopped: 0, refused: 0 };
+      const fields = Object.keys(saved.deliveries[0]).filter((field) => field !== "_id");
+      assert.equal(fields.length, 19);
+      for (const field of fields) {
+        for (const value of values) {
+          const change =
+            value === undefined ? { $unset: { [field]: 1 } } : { $set: { [field]: value } };
+          const damage = () => db.collection("deliveries").updateOne({ sequence: 12 }, change);
+          const seen = [];
+          for (const play of [outcome, outcomeOfFull]) {
+            // The unique index does not allow a second ball 1.
+            const error = await damage().then(() => null, (reason) => reason);
+            if (error) {
+              assert.deepEqual([field, error.code], ["sequence", 11000]);
+              break;
+            }
+            seen.push(await play(player));
+            await restore(seen.at(-1).startsWith("saved"));
+          }
+          if (seen.length === 0) {
+            results.refused++;
+            continue;
+          }
+          const label = `${field}: ${BSON.EJSON.stringify({ value }, { relaxed: false })}`;
+          assert.equal(seen[0], seen[1], label);
+          assert.match(seen[0], /^(saved ball 15$|SimulatorError: The scores are damaged)/, label);
+          results[seen[0].startsWith("saved") ? "saved" : "stopped"]++;
         }
       }
-      assert.equal((await checkScores(db)).balls, turns);
+      assert.deepEqual(await readAll(db), stored);
+      t.diagnostic(`${fields.length} fields: ${JSON.stringify(results)}`);
+      assert.equal(results.refused, 5); // 1 as each type of number, and a list of it
+      assert.ok(results.saved > 0 && results.stopped > 0);
     }));
 
-  test("a commit whose result is unknown is saved once", { skip }, (t) =>
+  // Plays the same turn with and without the short text. Both must stop with this message,
+  // and save nothing.
+  const bothStop = async (db, player, message, label) => {
+    const before = await readAll(db);
+    const seen = [await outcome(player), await outcomeOfFull(player)];
+    assert.equal(seen[0], seen[1], label);
+    assert.match(seen[0], message, label);
+    assert.deepEqual(await readAll(db), before, `${label}: something was saved`);
+  };
+
+  test("an innings ID that looks like an instruction stops the simulator", { skip }, (t) =>
     withDatabase(t, async (db) => {
       const player = fastPlayer(CAUGHT);
-      await player.next();
-      // MongoDB saves the ball, but answers that it is not sure, twice.
-      await setFailure(
-        { times: 2 },
-        {
-          failCommands: ["commitTransaction"],
-          writeConcernError: { code: 91, errmsg: "Replication is being shut down" },
+      const innings = db.collection("innings");
+      let cases = 0;
+      // The first innings, the second, and a finished match.
+      for (const balls of [5, 14, 20]) {
+        while ((await db.collection("deliveries").countDocuments()) < balls) await player.next();
+        for (const saved of await innings.find({}, { promoteValues: false }).toArray()) {
+          for (const _id of ["$innings", "$$ROOT", "$$this", "$_id", "$missing", "$", "innings"]) {
+            await innings.deleteOne({ _id: saved._id });
+            await innings.insertOne({ ...saved, _id });
+            const label = `${balls} balls, innings ${saved.inningsNumber}: ${_id}`;
+            await bothStop(db, player, /^SimulatorError: The scores are damaged/, label);
+            await innings.deleteOne({ _id });
+            await innings.insertOne(saved);
+            cases++;
+          }
         }
-      );
-      assert.equal((await player.next()).turn, 2);
-      assert.equal(await player.again(), null);
-      assert.equal((await player.next()).turn, 3);
-      assert.equal((await checkScores(db)).balls, 3);
+      }
+      // Without damage, the finished match is replaced.
+      assert.equal((await player.next()).isNewMatch, true);
+      t.diagnostic(`${cases} damaged innings IDs`);
+    }));
+
+  test("a sequence of another number type is treated as in the full records", { skip }, (t) =>
+    withDatabase(t, async (db) => {
+      const player = fastPlayer(SINGLE);
+      for (let ball = 0; ball < 6; ball++) await player.next();
+      const deliveries = db.collection("deliveries");
+      const change = async (sequence, value, type) => {
+        const { _id } = await deliveries.findOne({ sequence });
+        await deliveries.updateOne({ _id }, { $set: { sequence: value } });
+        assert.equal(await deliveries.countDocuments({ _id, sequence: { $type: type } }), 1);
+        return () => deliveries.updateOne({ _id }, { $set: { sequence } });
+      };
+      const { Long, Double, Decimal128 } = BSON;
+
+      // The right number as another type. These two have always been accepted.
+      for (const [type, value] of [["long", Long.fromNumber(3)], ["double", new Double(3)]]) {
+        const undo = await change(3, value, type);
+        for (const play of [outcome, outcomeOfFull]) {
+          const balls = await deliveries.countDocuments();
+          let result;
+          const { reads } = await countCommands(async () => (result = await play(player)));
+          assert.equal(result, `saved ball ${balls + 1}`, type);
+          assert.equal(reads.full, 1, `${type} must be checked with the full records`);
+        }
+        await undo();
+      }
+      const undo = await change(3, Decimal128.fromString("3"), "decimal");
+      const missing = /^SimulatorError: The scores are damaged: delivery 3 is missing$/;
+      await bothStop(db, player, missing, "decimal");
+      await undo();
+
+      // Wrong numbers, also on both sides of the 6 digits that the short text has room for.
+      const wrong = [
+        ...[999999, 1000000, 2 ** 31 - 1, 0, -1].map((number) => ["int", number]),
+        ...[["long", Long.fromNumber(999999)], ["long", Long.fromNumber(1000000)]],
+        ...[["double", new Double(999999)], ["double", new Double(1000000)]],
+        ...[["double", new Double(3.5)], ["decimal", Decimal128.fromString("1000000")]],
+      ];
+      for (const [type, value] of wrong) {
+        const undoWrong = await change(3, value, type);
+        await bothStop(db, player, /is missing$/, `${type} ${value}`);
+        await undoWrong();
+      }
+      assert.match(await outcome(player), /^saved ball/);
+      await checkScores(db);
+    }));
+
+  test("texts are compared exactly, whatever rules the collection has", { skip }, (t) =>
+    withDatabase(t, async (db) => {
+      const player = fastPlayer(CAUGHT);
+      for (let ball = 0; ball < 4; ball++) await player.next();
+      // The same records in a collection that takes "Caught" for "caught".
+      const saved = await db.collection("deliveries").find({}, { promoteValues: false }).toArray();
+      await db.collection("deliveries").drop();
+      await db.createCollection("deliveries", { collation: { locale: "en", strength: 2 } });
+      const deliveries = db.collection("deliveries");
+      await deliveries.createIndex({ match: 1, sequence: 1 }, { unique: true });
+      await deliveries.insertMany(saved);
+      assert.equal(await deliveries.countDocuments({ wicketType: "CAUGHT" }), 4);
+
+      const { reads } = await countCommands(() => player.next());
+      assert.deepEqual(reads, { short: 1, full: 0 });
+      for (const wicketType of ["Caught", "CAUGHT", "caught "]) {
+        await deliveries.updateOne({ sequence: 2 }, { $set: { wicketType } });
+        await bothStop(db, player, /^SimulatorError: The scores are damaged/, wicketType);
+      }
+      await deliveries.updateOne({ sequence: 2 }, { $set: { wicketType: "caught" } });
+      assert.equal(await outcome(player), "saved ball 6");
     }));
 
   test("the match continues after the database has lost its primary server", { skip }, (t) =>
@@ -607,6 +870,54 @@ function defineTests() {
       server.child.send("signal");
       assert.equal(await server.ended, 0, server.output);
       assert.equal((await checkScores(db)).balls, 1);
+    }));
+
+  // A server that is told to stop while its turn waits for the full records.
+  const stopDuringFullRead = async (db, blockTimeMS) => {
+    const player = fastPlayer(CAUGHT);
+    await player.next();
+    await needFullRecords(db);
+    await db.collection("simulations").updateOne({}, { $set: { nextBallAt: new Date(0) } });
+    const before = await readAll(db);
+    const server = startServer({ waits: true });
+    await started(server);
+    const namespace = `${db.databaseName}.deliveries`;
+    const block = { failCommands: ["find"], namespace, blockConnection: true, blockTimeMS };
+    await setFailure("alwaysOn", block);
+    server.child.send("play");
+    await waitFor(() => server.fullAt, 10000, "the turn asks for the full records");
+    server.child.send("signal");
+    await waitFor(() => server.signalAt, 2000, "the shutdown begins");
+    await setFailure("off"); // the read that has begun still waits
+    const code = await server.ended;
+    return { player, before, server, code, seconds: (server.endedAt - server.signalAt) / 1000 };
+  };
+
+  test("a shutdown while the full records are read finishes the ball", { skip }, (t) =>
+    withDatabase(t, async (db) => {
+      const { player, server, code, seconds } = await stopDuringFullRead(db, 1500);
+      assert.equal(code, 0, server.output);
+      assert.deepEqual([server.played, server.confirmed.length], [[2], 1]);
+      assert.ok(server.asked[0] > server.signalAt, "the ball was saved before the shutdown");
+      assert.equal((await checkScores(db)).balls, 2);
+      assert.equal((await player.next()).sequence, 3);
+      assert.equal((await checkScores(db)).balls, 3);
+      t.diagnostic(`ended ${seconds.toFixed(1)} s after the signal`);
+    }));
+
+  test("a read of the full records that is too slow to finish saves nothing", { skip }, (t) =>
+    withDatabase(t, async (db) => {
+      const { player, before, server, code, seconds } = await stopDuringFullRead(db, 8000);
+      assert.equal(code, 1, server.output);
+      assert.match(server.output, /stopped before everything had finished/);
+      assert.deepEqual([server.played, server.asked], [[], []]);
+      assert.ok(seconds >= 4.9 && seconds <= 7, `the server ended after ${seconds} s`);
+      for (const name of ["matches", "innings", "deliveries", "commentaries", "simulations"]) {
+        assert.deepEqual((await readAll(db))[name], before[name], `${name} was half saved`);
+      }
+      const turn = await waitFor(() => player.next().catch(() => null), 130000, "the next ball");
+      assert.equal(turn.sequence, 2);
+      assert.equal((await checkScores(db)).balls, 2);
     }));
 
   // A server that is stopped while its turn is held up in MongoDB.
@@ -961,7 +1272,14 @@ function defineTests() {
       show("last 10 balls", balls.slice(-10));
       show("whole match", balls);
 
-      // MongoDB counts by itself, and also counts what this test asks it.
+      // Without the short text, the simulator needed about 70000 bytes for each of these.
+      for (const { simulator } of balls.slice(-10)) {
+        const bytes = simulator.fromDatabase + simulator.toDatabase;
+        assert.ok(bytes < 25000, `one ball needed ${bytes} bytes`);
+      }
+
+      // MongoDB counts by itself, and also counts what this test asks it and what the driver
+      // sends in the background. That is a larger part now that a ball needs less.
       const total = (field) =>
         balls.reduce((sum, { simulator, follower: own }) => sum + simulator[field] + own[field], 0);
       const ratios = [
@@ -969,7 +1287,7 @@ function defineTests() {
         total("toDatabase") / Number(after.bytesIn - before.bytesIn),
       ];
       t.diagnostic(`counted here, compared with MongoDB's own counters: ${ratios.join(" and ")}`);
-      for (const ratio of ratios) assert.ok(ratio > 0.9 && ratio < 1.1, String(ratio));
+      for (const ratio of ratios) assert.ok(ratio > 0.8 && ratio < 1.1, String(ratio));
     }));
   // Only so that a test cannot hang.
   const ends = (promise) =>

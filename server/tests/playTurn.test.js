@@ -77,6 +77,21 @@ const next = (random) => {
 };
 const simulation = () => db.docs.Simulation[0];
 
+// The simulator reads the deliveries as a short text, and reads the full records only if that
+// does not show that everything is right. This changes the text, to test the second way.
+const changeShortText = (change) => {
+  const { aggregate } = Delivery.collection;
+  Delivery.collection.aggregate = (...args) => ({
+    toArray: async () => change(await aggregate(...args).toArray()),
+  });
+  return () => (Delivery.collection.aggregate = aggregate);
+};
+// As the simulator was before the short text: every ball is checked with the full records.
+const playFull = async (random) => {
+  const undo = changeShortText(() => []);
+  return play(random).finally(undo);
+};
+
 // Runs "around" instead of the commit of the next transaction. It gets the real commit.
 const aroundNextCommit = (around) => {
   const startSession = mongoose.connection.startSession;
@@ -411,7 +426,7 @@ const watch = (methods) => (t, failAt = Infinity, makeError) => {
   for (const Model of MODELS) {
     for (const method of methods) {
       const original = Model.collection[method];
-      if (method === "find") {
+      if (["find", "aggregate"].includes(method)) {
         t.mock.method(Model.collection, method, (...args) => ({
           toArray: async () => {
             steps.push(`${Model.modelName} ${method}`);
@@ -432,7 +447,7 @@ const watch = (methods) => (t, failAt = Infinity, makeError) => {
 };
 
 const watchWrites = watch(WRITE_METHODS);
-const watchReads = watch(["find", "findOne", "countDocuments"]);
+const watchReads = watch(["find", "findOne", "countDocuments", "aggregate"]);
 
 const CLAIM = ["Simulation findOneAndUpdate", "Match findOneAndUpdate"];
 const BALL = ["Delivery insertOne", "Commentary insertOne"];
@@ -447,12 +462,21 @@ const NEW_MATCH = [
   "Innings insertOne",
   LAST,
 ];
-const SCORES = ["Innings find", "Delivery find"];
+const SCORES = ["Innings find", "Delivery aggregate"];
+const FULL_SCORES = [...SCORES, "Innings find", "Delivery find"];
 const START_CHECKS = ["Match findOne", "Player countDocuments"];
 // How to reach each kind of turn, and what that turn must write and read.
 const TURNS = {
   "the first match": [async () => {}, NEW_MATCH, START_CHECKS],
   "an ordinary ball": [() => play(), [...CLAIM, ...BALL, "Innings updateOne", LAST], SCORES],
+  "a ball that needs the full records": [
+    async () => {
+      await play();
+      changeShortText(([{ text }]) => [{ text: text.replace("F", "!") }]);
+    },
+    [...CLAIM, ...BALL, "Innings updateOne", LAST],
+    FULL_SCORES,
+  ],
   "the end of the first innings": [
     async () => {
       await play(CAUGHT);
@@ -744,19 +768,23 @@ test("a match deleted during the turn is replaced by one complete new match", as
 
 // ---- Damage ----
 
-// Checks that a turn stops with this message, twice, and saves nothing.
+// Checks that a turn stops with this message, twice, and saves nothing. The message must be
+// exactly the one that a check of only the full records gives.
 const stops = async (message, label) => {
   db.now += TURN_EVERY;
   const before = copy();
-  for (let time = 1; time <= 2; time++) {
-    const error = await play().then(
+  const messages = new Set();
+  for (const turn of [play, play, playFull]) {
+    const error = await turn().then(
       () => assert.fail(`${label}: the turn did not stop`),
       (reason) => reason
     );
     assert.ok(error instanceof SimulatorError, `${label}: ${error.stack}`);
     assert.match(error.message, message, label);
     assert.deepEqual(copy(), before, `${label}: something was saved`);
+    messages.add(error.message);
   }
+  assert.equal(messages.size, 1, `${label}: ${[...messages].join(" / ")}`);
 };
 
 test("damaged scores stop the simulator, and nothing is saved or repaired", async () => {
@@ -865,6 +893,168 @@ test("damage to the first innings stops the second", async () => {
     damage(db.docs);
     await stops(/^The scores are damaged/, label);
   }
+});
+
+// ---- The short text and the full records ----
+
+// This also fails if there are more demo players than the short text has characters for.
+// With two more, every ball of the second innings would need the full records, and with
+// three more, every ball of the match. That is correct, but a lot of traffic.
+test("normal matches never need the full records", async (t) => {
+  for (const seed of [1, 2]) {
+    setUp();
+    const steps = watchReads(t);
+    const random = seeded(seed);
+    const { sequence } = await playUntil((result) => result.isMatchOver, random);
+    await next(random); // checks the finished match, and starts another
+    t.mock.restoreAll();
+    const reads = (name) => steps.filter((step) => step === name).length;
+    assert.deepEqual([reads("Delivery aggregate"), reads("Delivery find")], [sequence, 0]);
+  }
+});
+
+test("an unknown player in a ball is checked with the full records, and stops it", async (t) => {
+  for (const field of ["batter", "nonStriker", "bowler", "dismissedPlayer"]) {
+    for (const place of [0, 4]) {
+      setUp();
+      for (let ball = 1; ball <= 5; ball++) await next(CAUGHT);
+      const ball = db.docs.Delivery[place];
+      assert.ok(ball[field]);
+      ball[field] = newId();
+      db.now += TURN_EVERY;
+      const steps = watchReads(t);
+      await assert.rejects(play(), SimulatorError);
+      t.mock.restoreAll();
+      assert.deepEqual(steps, FULL_SCORES, field);
+      const number = new RegExp(`^The scores are damaged: delivery ${place + 1} (is|differs)`);
+      await stops(number, `unknown ${field}`);
+    }
+  }
+});
+
+// MongoDB would read a text that begins with "$" as an instruction. "$innings" would then fit
+// every ball, and a finished match with such damage would be replaced.
+test("an innings ID that looks like an instruction stops the simulator", async () => {
+  const firstInnings = async () => {
+    for (let ball = 1; ball <= 5; ball++) await next(SINGLE);
+  };
+  const secondInnings = async () => {
+    await firstInnings();
+    await playUntil((result) => result.isInningsOver, CAUGHT);
+    await next(CAUGHT);
+  };
+  const cases = [
+    ["first innings", firstInnings, 0],
+    ["second innings, first ID", secondInnings, 0],
+    ["second innings, second ID", secondInnings, 1],
+    ["finished match, first ID", finishMatch, 0],
+    ["finished match, second ID", finishMatch, 1],
+  ];
+  for (const [stage, reach, index] of cases) {
+    for (const id of ["$innings", "$$ROOT", "$$this", "$_id", "$missing", "$", "innings"]) {
+      setUp();
+      await reach();
+      db.docs.Innings[index]._id = id;
+      const matches = db.docs.Match.length;
+      await stops(/^The scores are damaged/, `${stage}: ${id}`);
+      assert.equal(db.docs.Match.length, matches);
+    }
+  }
+});
+
+// The short text has room for 6 digits. A match is never that long, so both sides of the
+// limit are damage.
+test("a sequence at the limit of the short text stops the simulator", async () => {
+  for (const place of [0, 2, 4]) {
+    for (const sequence of [999999, 1000000, 2 ** 31 - 1, 0, -1]) {
+      setUp();
+      for (let ball = 1; ball <= 5; ball++) await next(SINGLE);
+      db.docs.Delivery[place].sequence = sequence;
+      await stops(/^The scores are damaged: delivery \d is missing$/, `${place}: ${sequence}`);
+    }
+  }
+});
+
+test("with too many players for the short text, the full records are used", async (t) => {
+  const path = require.resolve("../simulator/playTurn");
+  const loaded = require.cache[path];
+  const extraTeam = (size) => ({
+    record: { _id: String(newId()) },
+    players: Array.from({ length: size }, () => ({ _id: String(newId()), name: "Extra" })),
+  });
+  // In the second innings, one more player still has a character. Two more do not.
+  const withoutShort = ["Innings find", ...FULL_SCORES.slice(-2)];
+  for (const [size, expected] of [[1, SCORES], [2, withoutShort]]) {
+    setUp();
+    for (let ball = 1; ball <= 5; ball++) await next(SINGLE);
+    await playUntil((result) => result.isInningsOver, CAUGHT);
+    const { sequence } = await next(CAUGHT);
+    DEMO_TEAMS.push(extraTeam(size));
+    delete require.cache[path];
+    try {
+      const other = require(path);
+      const turn = () => other.playTurn({ clock: () => db.now, random: SINGLE });
+      db.now += TURN_EVERY;
+      const steps = watchReads(t);
+      assert.equal((await turn()).sequence, sequence + 1);
+      t.mock.restoreAll();
+      assert.deepEqual(steps, expected, `${size} more`);
+      checkMatch(db.docs.Match[0]);
+
+      // Damage is found as always.
+      db.docs.Delivery[2].runs += 1;
+      db.now += TURN_EVERY;
+      const before = copy();
+      await assert.rejects(turn(), { name: "SimulatorError", message: /^The scores are damaged/ });
+      assert.deepEqual(copy(), before);
+    } finally {
+      t.mock.restoreAll();
+      DEMO_TEAMS.pop();
+      require.cache[path] = loaded;
+    }
+  }
+});
+
+test("any value in any field of a ball gives the same result as the full records", async () => {
+  const FIELDS = [
+    ...["_id", "match", "innings", "sequence", "overNumber", "ballNumber", "batter"],
+    ...["nonStriker", "bowler", "runs", "extras", "extraType", "isWicket", "wicketType"],
+    ...["dismissedPlayer", "isLegalDelivery", "commentary", "createdAt", "updatedAt", "__v"],
+  ];
+  const values = {
+    ...{ missing: undefined, null: null, text: "x", "empty text": "", true: true, false: false },
+    ...{ 0: 0, 1: 1, half: 0.5, negative: -1, 35: 35, 36: 36, large: 2 ** 40, wide: "wide" },
+    ...{ caught: "caught", list: [1], date: new Date(0), "!": "!", ",": "," },
+    ...{ "unknown ID": newId(), player: new mongoose.Types.ObjectId(DEMO_TEAMS[0].players[0]._id) },
+  };
+  const outcome = (turn) =>
+    turn().then(
+      ({ sequence }) => `saved ball ${sequence}`,
+      (error) => `${error.name}: ${error.message}`
+    );
+  const results = { saved: 0, stopped: 0 };
+  for (const field of FIELDS) {
+    for (const [label, value] of Object.entries(values)) {
+      const seen = [];
+      for (const turn of [play, playFull]) {
+        setUp();
+        for (const random of [SINGLE, CAUGHT, SINGLE]) await next(random);
+        const [, ball] = db.docs.Delivery;
+        // A new field must be added to this list, and to the short text if it matters.
+        assert.deepEqual(Object.keys(ball).sort(), [...FIELDS].sort());
+        if (value === undefined) delete ball[field];
+        else ball[field] = value;
+        db.now += TURN_EVERY;
+        const before = copy();
+        seen.push(await outcome(turn));
+        if (!seen.at(-1).startsWith("saved")) assert.deepEqual(copy(), before);
+      }
+      assert.equal(seen[0], seen[1], `${field}: ${label}`);
+      assert.match(seen[0], /^(saved ball 4$|SimulatorError: The scores are damaged)/);
+      results[seen[0].startsWith("saved") ? "saved" : "stopped"]++;
+    }
+  }
+  assert.ok(results.saved > 0 && results.stopped > 0);
 });
 
 test("a match that is not a playable demo match is never touched", async () => {
@@ -1099,6 +1289,25 @@ test("the pretend database is as strict as these tests need", async () => {
   for (const update of unsupported) {
     await assert.rejects(collection.updateOne({ _id: "demo" }, update), /does not support/);
   }
+
+  const unsupportedReads = [
+    [{ $match: {} }],
+    [{ $match: { _id: "demo" } }, { $lookup: {} }],
+    [{ $match: { _id: "demo" } }, { $project: { _id: 0, x: { $toUpper: "$_id" } } }],
+    [{ $match: { _id: "demo" } }, { $project: { _id: 0, x: { $concat: ["a", "$turn"] } } }],
+  ];
+  const collation = { locale: "simple" };
+  for (const pipeline of unsupportedReads) {
+    const reading = collection.aggregate(pipeline, { collation });
+    await assert.rejects(reading.toArray(), /this aggregation/);
+  }
+  // What looks like an instruction is only a text inside $literal.
+  const texts = { _id: 0, read: "$turn", literal: { $literal: ["$turn"] } };
+  const reading = [{ $match: { _id: "demo" } }, { $project: texts }];
+  assert.deepEqual(await collection.aggregate(reading, { collation }).toArray(), [
+    { read: 0, literal: ["$turn"] },
+  ]);
+  await assert.rejects(collection.aggregate(reading).toArray(), /this aggregation/);
 
   // Two transactions cannot both add a record with the same unique values.
   const match = newId();
