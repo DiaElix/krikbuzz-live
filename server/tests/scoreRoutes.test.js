@@ -218,12 +218,13 @@ test("GET /demo gives a 404 if there is no valid demo match", async () => {
 
 test("GET /:id/score returns the stored score and who is playing", async () => {
   const match = addMatch();
-  addInnings(match, 1);
+  const innings = addInnings(match, 1);
   addInnings(addMatch(), 1, { runs: 99 }); // of another match
   assert.deepEqual(await getScore(match), {
     match: shown(match),
     innings: [
       {
+        inningsId: String(innings._id),
         inningsNumber: 1,
         battingTeam: COMETS.record._id,
         bowlingTeam: ROCKETS.record._id,
@@ -351,6 +352,7 @@ test("missing or damaged values are null, and nothing crashes", async () => {
   delete innings.balls;
   const { innings: [shownInnings], current } = await getScore(match);
   assert.deepEqual(shownInnings, {
+    inningsId: String(innings._id),
     inningsNumber: 1,
     battingTeam: null,
     bowlingTeam: ROCKETS.record._id,
@@ -424,6 +426,18 @@ test("a damaged inningsNumber is null, and that innings is never the current one
 
     match.currentInnings = value; // both are damaged in the same way
     assert.ok([undefined, 1].includes((await getScore(match)).current?.inningsNumber), `${value}`);
+  }
+});
+
+test("a damaged innings ID is null, and the rest of the innings is still shown", async () => {
+  const match = addMatch();
+  const innings = addInnings(match, 1);
+  const good = await getScore(match);
+  const text = String(innings._id); // looks right, but deliveries do not refer to a text
+  for (const value of [text, "hunter22", "", 42, true, null, undefined, { password: "hunter22" }]) {
+    innings._id = value;
+    const expected = { ...good, innings: [{ ...good.innings[0], inningsId: null }] };
+    assert.deepEqual(await getScore(match), expected, `${value}`);
   }
 });
 
@@ -649,6 +663,36 @@ test("the score is right after every ball of a match played by the simulator", a
   const [, { match }] = await get("/demo");
   assert.equal(match.status, "completed");
   assert.match(match.result, /won by|tied/);
+});
+
+test("every delivery belongs to exactly one innings of the score", async () => {
+  const playBall = startSimulator();
+  let turn;
+  while (!turn?.isMatchOver) turn = await playBall();
+  const { innings, lastSequence } = await getScore({ _id: turn.match });
+  assert.deepEqual(innings.map(({ inningsNumber }) => inningsNumber), [1, 2]);
+
+  const squads = new Map(DEMO_TEAMS.map(({ record }) => [record._id, record.players]));
+  const balls = { 1: 0, 2: 0 };
+  for (let after = 0, hasMore = true; hasMore; ) {
+    const [status, page] = await get(`/${turn.match}/deliveries?after=${after}&limit=100`);
+    assert.equal(status, 200);
+    for (const { sequence, inningsId, batter: batterId, bowler } of page.deliveries) {
+      const own = innings.filter((shown) => shown.inningsId === inningsId);
+      assert.equal(own.length, 1, `ball ${sequence}`);
+      const [{ inningsNumber, battingTeam, bowlingTeam }] = own;
+      const saved = docs.Delivery.find((ball) => ball.sequence === sequence);
+      const stored = docs.Innings.find(({ _id }) => _id.equals(saved.innings));
+      assert.equal(inningsNumber, stored.inningsNumber, `ball ${sequence}`);
+      // The players show the same, without any innings ID.
+      assert.ok(squads.get(battingTeam).includes(batterId), `ball ${sequence}`);
+      assert.ok(squads.get(bowlingTeam).includes(bowler), `ball ${sequence}`);
+      balls[inningsNumber]++;
+    }
+    ({ nextAfter: after, hasMore } = page);
+  }
+  assert.equal(balls[1] + balls[2], lastSequence);
+  assert.ok(balls[1] > 0 && balls[2] > 0, JSON.stringify(balls));
 });
 
 // ---- Pages of deliveries and commentary ----

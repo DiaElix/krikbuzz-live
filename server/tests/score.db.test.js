@@ -226,7 +226,11 @@ const checkScore = async (db, id) => {
   const allInnings = await read(db, "innings", { match: stored._id });
   const fields = ["inningsNumber", "battingTeam", "bowlingTeam", "runs", "wickets", "overs"];
   fields.push("balls", "extras", "status");
-  assert.deepEqual(innings, chosen(fields, allInnings));
+  const expected = chosen(fields, allInnings).map((values, index) => ({
+    inningsId: String(allInnings[index]._id),
+    ...values,
+  }));
+  assert.deepEqual(innings, expected);
   const newest = json(allInnings.at(-1));
   const person = (_id) => _id && { _id, name: NAMES.get(_id) };
   assert.deepEqual(now, {

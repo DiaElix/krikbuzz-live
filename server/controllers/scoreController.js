@@ -59,6 +59,7 @@ const oversOf = (value) =>
 const idOf = (value) => (value instanceof mongoose.Types.ObjectId ? value : null);
 
 const publicInnings = (innings) => ({
+  inningsId: idOf(innings._id), // the same as in the innings' deliveries
   inningsNumber: countOf("inningsNumber", innings.inningsNumber),
   battingTeam: idOf(innings.battingTeam),
   bowlingTeam: idOf(innings.bowlingTeam),
