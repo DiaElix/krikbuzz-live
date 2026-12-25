@@ -1,0 +1,65 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+@layer base {
+  html {
+    @apply antialiased;
+  }
+  body {
+    @apply bg-night-950 text-night-100 font-sans;
+  }
+  h1, h2, h3 {
+    @apply tracking-tight;
+  }
+  :focus-visible {
+    @apply outline-2 outline-offset-2 outline-pitch-400;
+  }
+}
+
+@layer components {
+  .card {
+    @apply rounded-xl border border-night-800 bg-night-900/80 shadow-card;
+  }
+  .card-pad {
+    @apply p-4 sm:p-5;
+  }
+  .card-title {
+    @apply text-xs font-semibold uppercase tracking-widest text-night-300;
+  }
+  .btn {
+    @apply inline-flex items-center justify-center gap-2 rounded-lg px-4 py-2.5 text-sm font-semibold
+      transition-colors duration-150 disabled:cursor-not-allowed disabled:opacity-50;
+  }
+  .btn-primary {
+    @apply btn bg-pitch-500 text-night-950 hover:bg-pitch-400;
+  }
+  .btn-secondary {
+    @apply btn border border-night-700 bg-night-800 text-night-100 hover:border-night-600 hover:bg-night-700;
+  }
+  .input {
+    @apply w-full rounded-lg border border-night-700 bg-night-850 px-3.5 py-2.5 text-sm text-night-100
+      placeholder-night-400 transition-colors duration-150 focus:border-pitch-500 focus:outline-none;
+  }
+  .label {
+    @apply mb-1.5 block text-sm font-medium text-night-200;
+  }
+  .chip {
+    @apply inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-full text-xs font-bold font-mono;
+  }
+  .chip-dot {
+    @apply chip bg-night-800 text-night-300 border border-night-700;
+  }
+  .chip-run {
+    @apply chip bg-pitch-600 text-white;
+  }
+  .chip-four {
+    @apply chip bg-info text-night-950;
+  }
+  .chip-six {
+    @apply chip bg-ember-400 text-night-950;
+  }
+  .chip-wicket {
+    @apply chip bg-error text-white;
+  }
+}
