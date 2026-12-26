@@ -73,6 +73,7 @@ test("db name is opt-in; server starts and answers", async () => {
   }
 
   assert.deepEqual(mongoose.modelNames().sort(), [
+    "ChatMessage",
     "Commentary",
     "Delivery",
     "Innings",

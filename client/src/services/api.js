@@ -108,6 +108,8 @@ export const matchApi = {
     api.post(`/api/matches/${id}/predictions`, { innings, over, bucket }),
   getPredictions: (id) => api.get(`/api/matches/${id}/predictions`),
   getLeaderboard: (id) => api.get(`/api/matches/${id}/leaderboard`),
+  // Without `since`, these are the latest messages.
+  getChat: (id, since) => api.get(`/api/matches/${id}/chat`, { params: { since } }),
   postChat: (id, text) => api.post(`/api/matches/${id}/chat`, { text }),
   ask: (id, question) => api.post(`/api/matches/${id}/ask`, { question }),
 }

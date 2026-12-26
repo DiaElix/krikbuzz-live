@@ -6,6 +6,7 @@ const Delivery = require("../models/Delivery");
 const Prediction = require("../models/Prediction");
 const User = require("../models/User");
 const describeError = require("../utils/describeError");
+const shownName = require("../utils/shownName");
 const { DEMO } = require("./balls");
 
 const { BUCKETS } = Prediction;
@@ -129,7 +130,7 @@ const loadLeaderboard = async (id) => {
     // Fans with equal points share a rank.
     rank: 1 + totals.findIndex(({ points }) => points === total.points),
     userId: String(_id),
-    name: names.get(String(_id)) ?? "Former fan",
+    name: names.has(String(_id)) ? shownName(names.get(String(_id))) : "Former fan",
     ...total,
   }));
 };

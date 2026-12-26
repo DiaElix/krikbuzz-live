@@ -269,6 +269,7 @@ const startServer = async () => {
       // Not loaded if the simulator is off, because only its match has live updates.
       const { createLive, isLiveRequest } = require("./realtime/live");
       live = createLive();
+      app.locals.live = live; // for chat messages
       server = http.createServer({ shouldUpgradeCallback: isLiveRequest }, app);
       server.on("upgrade", live.handleUpgrade);
       finishRequests = trackRequests(server);

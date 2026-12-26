@@ -41,6 +41,7 @@ function openSample(setState) {
 export function useMatchSocket(matchId = DEMO_MATCH_ID, { sample = false } = {}) {
   const [state, setState] = useState(LOADING)
   const sessionRef = useRef(null)
+  const chatListenersRef = useRef(new Set())
   const isSampleMode = import.meta.env.DEV && sample
 
   useEffect(() => {
@@ -51,6 +52,7 @@ export function useMatchSocket(matchId = DEMO_MATCH_ID, { sample = false } = {})
       api: matchApi,
       id: matchId,
       onChange: setState,
+      onChat: (message) => chatListenersRef.current.forEach((listener) => listener(message)),
       describeError: getErrorMessage,
       connect,
       ...DELAYS,
@@ -64,5 +66,12 @@ export function useMatchSocket(matchId = DEMO_MATCH_ID, { sample = false } = {})
 
   const retry = useCallback(() => sessionRef.current?.retry(), [])
 
-  return { ...state, isSampleMode, retry }
+  // Chat messages are passed on one by one. As state, two at the same moment could become one.
+  const subscribeChat = useCallback((listener) => {
+    const listeners = chatListenersRef.current
+    listeners.add(listener)
+    return () => listeners.delete(listener)
+  }, [])
+
+  return { ...state, isSampleMode, retry, subscribeChat }
 }

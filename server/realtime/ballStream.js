@@ -3,8 +3,12 @@
 //
 // The viewer sends nothing. It first gets every ball after "since", in order, and then each
 // new ball. Every ball is one message: { "type": "ball", "seq": 123, ... }, as in
-// GET /api/matches/:id/balls. A new leaderboard comes as
-// { "type": "leaderboard", "matchId", "leaderboard" }. To reconnect, open the address again with the last seq.
+// GET /api/matches/:id/balls. To reconnect, open the address again with the last seq.
+//
+// Between the balls there can be other messages. They have no "seq" at the top:
+//   { "type": "leaderboard", "matchId", "leaderboard" }
+//   { "type": "chat", "matchId", "message": { "seq", "name", "text", ... } }, where the seq
+//   only counts chat messages. Missed ones are in GET /api/matches/:id/chat?since=
 //
 // HOW NO BALL IS LOST OR REPEATED: one feed reads the new demo balls for all viewers, and
 // "feed.last" is the seq up to which it has sent them. A new viewer is given the saved balls

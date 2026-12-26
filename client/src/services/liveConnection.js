@@ -51,6 +51,14 @@ const CHECKS = {
   // The demo's new leaderboard, after an over was scored.
   leaderboard: ({ leaderboard }) => Array.isArray(leaderboard) && leaderboard.every(isRecord),
 
+  // A new chat message. Its seq counts the chat messages, not the balls.
+  chat: ({ message }) =>
+    isRecord(message) &&
+    isCount(message.seq) &&
+    message.seq >= 1 &&
+    typeof message.name === 'string' &&
+    typeof message.text === 'string',
+
   error: () => true,
 }
 

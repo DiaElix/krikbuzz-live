@@ -1,6 +1,5 @@
 import { useParams, useSearchParams } from 'react-router-dom'
 import { useMatchSocket } from '../hooks/useMatchSocket'
-import { useAuth } from '../context/AuthContext'
 import Scoreboard from '../components/Scoreboard'
 import BallFeed from '../components/BallFeed'
 import CommentaryFeed from '../components/CommentaryFeed'
@@ -74,9 +73,19 @@ export default function MatchCentre() {
   const { id } = useParams()
   const [searchParams] = useSearchParams()
   const matchId = id || DEMO_MATCH_ID
-  const { phase, match, balls, notes, error, isRetrying, live, leaderboard, isSampleMode, retry } =
-    useMatchSocket(matchId, { sample: searchParams.get('sample') === '1' })
-  const { isAuthenticated } = useAuth()
+  const {
+    phase,
+    match,
+    balls,
+    notes,
+    error,
+    isRetrying,
+    live,
+    leaderboard,
+    isSampleMode,
+    retry,
+    subscribeChat,
+  } = useMatchSocket(matchId, { sample: searchParams.get('sample') === '1' })
 
   if (phase === 'notFound') return <MatchProblem title="Match unavailable" message={error} />
   if (phase === 'waiting' || phase === 'unavailable') {
@@ -131,7 +140,12 @@ export default function MatchCentre() {
             isSampleMode={isSampleMode}
           />
           <Leaderboard matchId={matchId} latest={leaderboard} />
-          <ChatPanel matchId={matchId} isAuthenticated={isAuthenticated} />
+          <ChatPanel
+            matchId={matchId}
+            isLive={live === 'live' || live === 'delayed'}
+            subscribeChat={subscribeChat}
+            isSampleMode={isSampleMode}
+          />
           <AskMatch matchId={matchId} />
         </div>
       </div>

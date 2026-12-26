@@ -18,6 +18,7 @@ const {
   listOwnPredictions,
   getLeaderboard,
 } = require("../controllers/predictionController");
+const { postMessage, listMessages } = require("../controllers/chatController");
 const requireAuth = require("../middleware/requireAuth");
 const requireAdmin = require("../middleware/requireAdmin");
 const requireStrings = require("../middleware/requireStrings");
@@ -36,9 +37,12 @@ router.get("/:id/balls", getBalls); // "demo" means all demo matches here
 
 router.get("/:id/leaderboard", getLeaderboard); // "demo" means all demo matches here
 
+router.get("/:id/chat", demoToId, listMessages);
+
 // Everyone who is logged in
 router.post("/:id/predictions", requireAuth, demoToId, submitPrediction);
 router.get("/:id/predictions", requireAuth, listOwnPredictions);
+router.post("/:id/chat", requireAuth, demoToId, postMessage);
 
 // Admins only
 const adminOnly = [requireAuth, requireAdmin];
