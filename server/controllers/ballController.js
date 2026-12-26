@@ -30,7 +30,7 @@ const getBalls = async (req, res) => {
   const exists = id === DEMO ? await findDemoId() : await Match.exists({ _id: id });
   if (!exists) throw new AppError(404, id === DEMO ? "There is no demo match" : "Match not found");
 
-  const batches = ballsAfter(id, since);
+  const batches = ballsAfter(id, since, () => !res.destroyed);
   const readNext = async () => {
     const { done, value } = await batches.next();
     return { done, value: done ? null : await addLines(value) };

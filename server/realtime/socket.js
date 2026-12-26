@@ -30,6 +30,7 @@
 // unknown field. Messages and addresses of viewers are never logged.
 const { STATUS_CODES } = require("node:http");
 const { WebSocketServer, WebSocket } = require("ws");
+const closeSoon = require("./closeSoon");
 const { createFollower } = require("./follower");
 const { MAX_SEQUENCE } = require("../controllers/scoreController");
 
@@ -157,7 +158,7 @@ const createLiveUpdates = ({ limits, follow = createFollower, logError } = {}) =
 
   const refuse = (socket, code, closeCode = REFUSED) => {
     send(socket, JSON.stringify({ type: "error", code }));
-    socket.close(closeCode, code);
+    closeSoon(socket, closeCode, code, most.closeWithin);
   };
 
   // Returns whether the follower started in time. If it starts or fails later, this viewer

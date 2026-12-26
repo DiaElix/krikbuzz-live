@@ -23,6 +23,7 @@
 const { WebSocketServer, WebSocket } = require("ws");
 const Match = require("../models/Match");
 const describeError = require("../utils/describeError");
+const closeSoon = require("./closeSoon");
 const { DEMO, ballsAfter, lastDemoSeq, readSince } = require("../services/balls");
 
 const LIMITS = {
@@ -33,6 +34,7 @@ const LIMITS = {
   pingEvery: 30000,
   waitingBytes: 1024 * 1024, // not yet sent to a viewer who is too slow
   leaveWithin: 800,
+  refuseWithin: 1000,
 };
 const GOING_AWAY = 1001;
 const REFUSED = 1008;
@@ -157,13 +159,13 @@ const createBallStream = ({
   const refuse = (socket, code, closeCode = REFUSED) => {
     if (socket.readyState !== WebSocket.OPEN) return;
     socket.send(JSON.stringify({ type: "error", code }), () => {});
-    socket.close(closeCode, code);
+    closeSoon(socket, closeCode, code, most.refuseWithin);
   };
   const isOpen = ({ socket }) => socket.readyState === WebSocket.OPEN;
 
   // Sends saved balls, and waits after each batch until the viewer's connection took it.
   const sendSaved = async (viewer) => {
-    for await (const balls of readBalls(viewer.id, viewer.last)) {
+    for await (const balls of readBalls(viewer.id, viewer.last, () => isOpen(viewer))) {
       let sent;
       for (const ball of balls) {
         if (!isOpen(viewer)) return;

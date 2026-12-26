@@ -12,9 +12,16 @@ const Innings = require("../models/Innings");
 const Delivery = require("../models/Delivery");
 const Player = require("../models/Player");
 const { damage } = require("../controllers/scoreController");
+const { createTurns } = require("./turns");
 
 const DEMO = "demo";
 const BATCH = 500; // balls that are read at once
+const LONG = 500; // more balls than this are a long history
+
+// Long histories are read one batch at a time, whoever asks, with a pause after each batch. Without
+// this, a few of them at once would keep a small server so busy that the live balls come late.
+// Viewers who missed only some balls never wait here, and neither do the live balls.
+const longTurns = createTurns({ pause: 100, busyPause: 300 }); // milliseconds
 
 // "majority" gives only what stays saved if a database server fails.
 const read = (query) => query.readConcern("majority").lean();
@@ -76,30 +83,42 @@ const publicBall = (ball, match, innings, names) => {
 //
 // A match and its balls are saved together, so all balls up to the match's count must be
 // there. If one is missing, this throws. A gap would otherwise look like a complete answer.
-async function* ballsAfter(id, since) {
+//
+// "isWanted" says whether somebody still waits for the balls. If not, the list ends early.
+async function* ballsAfter(id, since, isWanted = () => true) {
   const matches = await findMatches(id, since);
   if (matches.length === 0) return;
   // After the matches, so that the innings of every counted ball exist already.
-  const [allInnings, players] = await Promise.all([
-    read(
-      Innings.find({ match: { $in: matches.map(({ _id }) => _id) } }).select("inningsNumber")
-    ),
-    read(
-      Player.find({ team: { $in: matches.flatMap(({ team1, team2 }) => [team1, team2]) } })
-        .select("name")
-    ),
-  ]);
+  const readNames = () =>
+    Promise.all([
+      read(
+        Innings.find({ match: { $in: matches.map(({ _id }) => _id) } }).select("inningsNumber")
+      ),
+      read(
+        Player.find({ team: { $in: matches.flatMap(({ team1, team2 }) => [team1, team2]) } })
+          .select("name")
+      ),
+    ]);
+  const isLong = lastSeqOf(matches.at(-1)) - since > LONG;
+  const inTurn = (work) => (isLong ? longTurns.take(work, isWanted) : work());
+  const found = await inTurn(readNames);
+  if (!found) return; // nobody waits for the balls any more
+  const [allInnings, players] = found;
   const innings = new Map(allInnings.map((one) => [String(one._id), one.inningsNumber]));
   const names = new Map(players.map(({ _id, name }) => [String(_id), name]));
 
   for (const match of matches) {
     let last = Math.max(since - offsetOf(match), 0);
     while (last < match.deliveryCount) {
-      const balls = await read(
-        Delivery.find({ match: match._id, sequence: { $gt: last, $lte: match.deliveryCount } })
-          .sort({ sequence: 1 })
-          .limit(BATCH)
-      );
+      const from = last;
+      const readBatch = () =>
+        read(
+          Delivery.find({ match: match._id, sequence: { $gt: from, $lte: match.deliveryCount } })
+            .sort({ sequence: 1 })
+            .limit(BATCH)
+        );
+      const balls = await inTurn(readBatch);
+      if (!balls) return;
       const isWhole =
         balls.length > 0 && balls.every(({ sequence }, index) => sequence === last + index + 1);
       if (!isWhole) throw damage("The records of a ball are missing");
