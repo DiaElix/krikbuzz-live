@@ -111,6 +111,9 @@ export const matchApi = {
   // Without `since`, these are the latest messages.
   getChat: (id, since) => api.get(`/api/matches/${id}/chat`, { params: { since } }),
   postChat: (id, text) => api.post(`/api/matches/${id}/chat`, { text }),
+  // The AI commentary, and the summaries of the innings that have ended.
+  getLines: (id) => api.get(`/api/matches/${id}/lines`),
+  getSummaries: (id) => api.get(`/api/matches/${id}/summaries`),
   ask: (id, question) => api.post(`/api/matches/${id}/ask`, { question }),
 }
 

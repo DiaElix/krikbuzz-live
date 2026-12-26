@@ -19,6 +19,12 @@ const {
   getLeaderboard,
 } = require("../controllers/predictionController");
 const { postMessage, listMessages } = require("../controllers/chatController");
+const {
+  knowUser,
+  askMatch,
+  listLines,
+  listSummaries,
+} = require("../controllers/aiController");
 const requireAuth = require("../middleware/requireAuth");
 const requireAdmin = require("../middleware/requireAdmin");
 const requireStrings = require("../middleware/requireStrings");
@@ -38,6 +44,9 @@ router.get("/:id/balls", getBalls); // "demo" means all demo matches here
 router.get("/:id/leaderboard", getLeaderboard); // "demo" means all demo matches here
 
 router.get("/:id/chat", demoToId, listMessages);
+router.get("/:id/lines", demoToId, listLines); // the AI commentary
+router.get("/:id/summaries", listSummaries); // "demo" can mean the match before here
+router.post("/:id/ask", knowUser, askMatch);
 
 // Everyone who is logged in
 router.post("/:id/predictions", requireAuth, demoToId, submitPrediction);

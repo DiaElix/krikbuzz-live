@@ -1,10 +1,11 @@
 import { useState } from 'react'
-import { matchApi, getErrorMessage } from '../services/api'
+import { matchApi, getErrorMessage, getFieldErrors } from '../services/api'
 
 const EXAMPLE_QUESTIONS = [
+  'Who is the top scorer?',
   'What is the current run rate?',
   'How many wickets have fallen?',
-  'How many runs has the team scored?',
+  'What happened in the last over?',
 ]
 
 export default function AskMatch({ matchId }) {
@@ -24,7 +25,7 @@ export default function AskMatch({ matchId }) {
       const { data } = await matchApi.ask(matchId, trimmed)
       setAnswer(data?.answer || data?.response || 'No answer returned.')
     } catch (err) {
-      setError(getErrorMessage(err))
+      setError(getFieldErrors(err).question ?? getErrorMessage(err))
     } finally {
       setLoading(false)
     }
@@ -49,7 +50,9 @@ export default function AskMatch({ matchId }) {
         <label htmlFor="ask-input" className="sr-only">Ask a question about the match</label>
         <input
           id="ask-input"
-          className="input flex-1"
+          className="input min-w-0 flex-1"
+          autoComplete="off"
+          maxLength={200}
           placeholder="e.g. What is the current run rate?"
           value={question}
           onChange={(e) => setQuestion(e.target.value)}
@@ -75,14 +78,14 @@ export default function AskMatch({ matchId }) {
 
       <div className="mt-4 min-h-[72px] rounded-lg border border-night-800 bg-night-850 p-3.5">
         {loading ? (
-          <div className="flex items-center gap-2 text-sm text-night-400" aria-busy="true">
+          <div className="flex items-center gap-2 text-sm text-night-400" role="status" aria-busy="true">
             <span className="h-2 w-2 animate-pulse-dot rounded-full bg-pitch-400" aria-hidden="true" />
             Analysing the match…
           </div>
         ) : error ? (
           <p role="alert" className="text-sm text-error-light">{error}</p>
         ) : answer ? (
-          <div className="animate-fade-up">
+          <div className="animate-fade-up" role="status">
             <p className="text-xs font-medium text-night-400">Q: {asked}</p>
             <p className="mt-1.5 text-sm leading-relaxed text-night-100">{answer}</p>
           </div>

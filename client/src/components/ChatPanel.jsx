@@ -9,9 +9,9 @@ const MAX_LENGTH = 280 // as on the server
 const POLL_EVERY = 5000 // only while there is no live connection
 const EMPTY = { messages: [], isLoaded: false, hasFailed: false }
 
-// `subscribeChat(listener)` calls the listener with each live message, and with null after
-// each reconnect, when messages can be missing.
-export default function ChatPanel({ matchId, isLive, subscribeChat, isSampleMode }) {
+// `subscribeExtras(listener)` calls the listener with each live message that is not about a ball,
+// and with null after each reconnect, when some can be missing.
+export default function ChatPanel({ matchId, isLive, subscribeExtras, isSampleMode }) {
   const { isAuthenticated, user } = useAuth()
   const [chat, setChat] = useState(EMPTY)
   const [text, setText] = useState('')
@@ -29,15 +29,16 @@ export default function ChatPanel({ matchId, isLive, subscribeChat, isSampleMode
       onChange: setChat,
     })
     sessionRef.current = session
-    const unsubscribe = subscribeChat((message) =>
-      message ? session.receive(message) : session.refresh()
-    )
+    const unsubscribe = subscribeExtras((message) => {
+      if (!message) session.refresh()
+      else if (message.type === 'chat') session.receive(message.message)
+    })
     return () => {
       sessionRef.current = null
       unsubscribe()
       session.close()
     }
-  }, [matchId, subscribeChat, isSampleMode])
+  }, [matchId, subscribeExtras, isSampleMode])
 
   useEffect(() => {
     if (isLive || isSampleMode) return

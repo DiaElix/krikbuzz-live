@@ -51,6 +51,12 @@ const CHECKS = {
   // The demo's new leaderboard, after an over was scored.
   leaderboard: ({ leaderboard }) => Array.isArray(leaderboard) && leaderboard.every(isRecord),
 
+  // The AI commentary of balls that came before.
+  commentary: ({ matchId, lines }) =>
+    isMatchId(matchId) &&
+    Array.isArray(lines) &&
+    lines.every((line) => isRecord(line) && isCount(line.sequence) && typeof line.text === 'string'),
+
   // A new chat message. Its seq counts the chat messages, not the balls.
   chat: ({ message }) =>
     isRecord(message) &&

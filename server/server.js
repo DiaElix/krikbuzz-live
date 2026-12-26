@@ -27,6 +27,9 @@ const Commentary = require("./models/Commentary");
 
 
 const app = express();
+// Behind a proxy, as with most hosts, every request seems to come from the same address. Then
+// TRUST_PROXY=1 says that there is one, and req.ip is the visitor's address again.
+app.set("trust proxy", Number(process.env.TRUST_PROXY) || false);
 
 // Middleware
 app.use(cors());
@@ -289,10 +292,16 @@ const startServer = async () => {
       const { createSimulator } = require("./simulator"); // not loaded if it is off
       const { keepRunning } = require("./simulator/keepRunning");
       const { createSettler } = require("./services/predictions");
+      const { createCommentator } = require("./services/commentator");
       const settler = createSettler({ publish: live.publish });
+      const commentator = createCommentator({
+        publish: live.publish,
+        countViewers: live.countViewers,
+      });
       const onTurn = () => {
         live.wake(); // first, so that viewers get the ball at once
         settler.wake();
+        commentator.wake();
       };
       const simulator = keepRunning(() => createSimulator({ onTurn }));
       app.locals.simulator = simulator; // for POST /api/matches/:id/simulate

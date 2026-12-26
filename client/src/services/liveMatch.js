@@ -229,8 +229,8 @@ export const LOADING = {
  * Then the demo match is kept up to date, if there is a `connect`. It gets { position,
  * onMessage, onLost } and returns { settle, fail, close }, as in liveConnection.js.
  *
- * `onChat` gets each new chat message, and null after each connection, because messages can
- * have been missed before it.
+ * `onExtra` gets each "chat" and "commentary" message, and null after each connection, because
+ * some can have been missed before it.
  *
  * Returns { retry, close }.
  */
@@ -238,7 +238,7 @@ export function openMatch({
   api,
   id,
   onChange,
-  onChat = () => {},
+  onExtra = () => {},
   describeError,
   baseDelay,
   maxDelay,
@@ -405,8 +405,8 @@ export function openMatch({
       position: () => ({ matchId: data.matchId, after: data.deliveries.length }),
       onMessage: (message) => {
         // These have nothing to do with the balls, so they do not wait for them.
-        if (message.type === 'chat') return onChat(message.message)
-        if (message.type === 'subscribed') onChat(null)
+        if (message.type === 'chat' || message.type === 'commentary') return onExtra(message)
+        if (message.type === 'subscribed') onExtra(null)
         if (message.type === 'leaderboard') return change({ leaderboard: message.leaderboard })
         const work = { subscribed: onSubscribed, update: onUpdate, resync: onResync }[message.type]
         const onError = message.type === 'resync' ? planRecovery : () => connection.fail()

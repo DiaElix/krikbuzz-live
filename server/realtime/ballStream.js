@@ -7,6 +7,8 @@
 //
 // Between the balls there can be other messages. They have no "seq" at the top:
 //   { "type": "leaderboard", "matchId", "leaderboard" }
+//   { "type": "commentary", "matchId", "lines": [{ "seq", "text", ... }] }, the AI commentary of
+//   balls that were sent before
 //   { "type": "chat", "matchId", "message": { "seq", "name", "text", ... } }, where the seq
 //   only counts chat messages. Missed ones are in GET /api/matches/:id/chat?since=
 //
@@ -245,6 +247,7 @@ const createBallStream = ({
         if (viewer.id === id && isOpen(viewer)) viewer.socket.send(text, () => {});
       }
     },
+    countViewers: () => viewers.size,
     refuseNew: () => {
       isClosing = true;
     },

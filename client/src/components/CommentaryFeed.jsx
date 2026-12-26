@@ -8,7 +8,8 @@ function formatTime(iso) {
   }
 }
 
-function BallRow({ ball }) {
+// `line` is the AI commentary of this ball, if there is one.
+function BallRow({ ball, line }) {
   const { className, label } = ballChip(ball)
   return (
     <li className="flex gap-3 border-b border-night-800/70 py-3 last:border-0 animate-fade-up">
@@ -20,7 +21,14 @@ function BallRow({ ball }) {
             <span className="text-error-light"> · {ball.dismissal}</span>
           ) : null}
         </p>
-        <p className="mt-0.5 text-sm leading-relaxed text-night-300">{ball.commentary || 'No commentary for this delivery.'}</p>
+        <p className="mt-0.5 text-sm leading-relaxed text-night-300">
+          {line ?? (ball.commentary || 'No commentary for this delivery.')}
+          {line && (
+            <span className="ml-2 rounded-full bg-pitch-500/10 px-1.5 py-0.5 text-[10px] font-bold uppercase text-pitch-400">
+              AI
+            </span>
+          )}
+        </p>
       </div>
     </li>
   )
@@ -39,7 +47,7 @@ function NoteRow({ note }) {
   )
 }
 
-export default function CommentaryFeed({ balls, notes = [] }) {
+export default function CommentaryFeed({ balls, notes = [], lines = new Map() }) {
   // Newest first. A note was written after the ball with the same number, so it comes first.
   const rows = [
     ...notes.map((note) => ({ seq: note.seq, note })),
@@ -60,7 +68,7 @@ export default function CommentaryFeed({ balls, notes = [] }) {
       ) : (
         <ul className="divide-y divide-night-800/50">
           {latest.map(({ seq, ball, note }) =>
-            ball ? <BallRow key={seq} ball={ball} /> : <NoteRow key={note.key} note={note} />
+            ball ? <BallRow key={seq} ball={ball} line={lines.get(seq)} /> : <NoteRow key={note.key} note={note} />
           )}
         </ul>
       )}

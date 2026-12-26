@@ -107,3 +107,11 @@ test('chat messages from the live connection are checked', () => {
     assert.equal(read(bad), null)
   }
 })
+
+test('AI commentary from the live connection is checked', () => {
+  const read = (value) => readMessage(JSON.stringify({ type: 'commentary', matchId: 'a'.repeat(24), ...value }))
+  assert.equal(read({ lines: [{ seq: 9, sequence: 1, text: 'Four!' }] }).lines.length, 1)
+  for (const bad of [{}, { lines: [{ sequence: 1 }] }, { lines: [null] }, { matchId: 5, lines: [] }]) {
+    assert.equal(read(bad), null)
+  }
+})

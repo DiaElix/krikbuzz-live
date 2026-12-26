@@ -1,6 +1,8 @@
 import { useParams, useSearchParams } from 'react-router-dom'
 import { useMatchSocket } from '../hooks/useMatchSocket'
+import { useMatchAi } from '../hooks/useMatchAi'
 import Scoreboard from '../components/Scoreboard'
+import InningsSummaries from '../components/InningsSummaries'
 import BallFeed from '../components/BallFeed'
 import CommentaryFeed from '../components/CommentaryFeed'
 import PredictionPanel from '../components/PredictionPanel'
@@ -84,8 +86,10 @@ export default function MatchCentre() {
     leaderboard,
     isSampleMode,
     retry,
-    subscribeChat,
+    subscribeExtras,
   } = useMatchSocket(matchId, { sample: searchParams.get('sample') === '1' })
+
+  const { lines, summaries } = useMatchAi(matchId, isSampleMode ? null : match, subscribeExtras)
 
   if (phase === 'notFound') return <MatchProblem title="Match unavailable" message={error} />
   if (phase === 'waiting' || phase === 'unavailable') {
@@ -128,8 +132,9 @@ export default function MatchCentre() {
       <div className="grid gap-4 lg:grid-cols-3">
         <div className="space-y-4 lg:col-span-2">
           <Scoreboard match={match} />
+          <InningsSummaries summaries={summaries} matchId={match._id} />
           <BallFeed balls={balls} />
-          <CommentaryFeed balls={balls} notes={notes} />
+          <CommentaryFeed balls={balls} notes={notes} lines={lines} />
         </div>
 
         <div className="space-y-4">
@@ -143,7 +148,7 @@ export default function MatchCentre() {
           <ChatPanel
             matchId={matchId}
             isLive={live === 'live' || live === 'delayed'}
-            subscribeChat={subscribeChat}
+            subscribeExtras={subscribeExtras}
             isSampleMode={isSampleMode}
           />
           <AskMatch matchId={matchId} />

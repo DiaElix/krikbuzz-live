@@ -65,7 +65,10 @@ const createGemini = ({
     const { status } = response;
     const state = stateOf(model);
     if (status === 429) {
-      pause(model, state.quotaPause, "is out of quota (429)");
+      // Google names the limit, for example "GenerateRequestsPerDay... = 500".
+      const [limit] = (body?.error?.details ?? []).flatMap(({ violations }) => violations ?? []);
+      const name = String(limit?.quotaId ?? "").replace(/[^\w-]/g, "").slice(0, 80);
+      pause(model, state.quotaPause, `is out of quota (${name} ${Number(limit?.quotaValue) || ""})`);
       state.quotaPause = Math.min(state.quotaPause * 2, LONG_PAUSE);
       throw new GeminiError("is out of quota");
     }
@@ -91,23 +94,23 @@ const createGemini = ({
   /**
    * `instruction` says what to do, and `data` is what to do it with. They are sent in separate
    * fields, and data is written as JSON, so that a text in it cannot pass as an instruction.
-   * `timeout` is for all models together. Returns an object as described by `schema`, which the
+   * `models` names the models to ask, if not the usual ones. `timeout` is for all of them together. Returns an object as described by `schema`, which the
    * caller must still check.
    */
-  const ask = async ({ instruction, data, schema, timeout, maxTokens = 200 }) => {
+  const ask = async ({ instruction, data, schema, timeout, maxTokens = 200, temperature = 0, models: only }) => {
     if (!getKey()) throw new GeminiError("GEMINI_API_KEY is not set");
     const text = JSON.stringify({
       systemInstruction: { parts: [{ text: instruction }] },
       contents: [{ role: "user", parts: [{ text: JSON.stringify(data) }] }],
       generationConfig: {
-        temperature: 0,
+        temperature,
         maxOutputTokens: maxTokens,
         responseMimeType: "application/json",
         responseSchema: schema,
       },
     });
 
-    const models = getModels().filter((model) => !isPaused(model));
+    const models = (only ?? getModels()).filter((model) => !isPaused(model));
     const end = performance.now() + timeout;
     let problem = new GeminiError("Paused");
     for (const [index, model] of models.entries()) {
@@ -124,7 +127,10 @@ const createGemini = ({
     throw problem;
   };
 
-  return { ask };
+  // Whether asking makes sense now.
+  const isReady = (models = getModels()) => Boolean(getKey()) && models.some((model) => !isPaused(model));
+
+  return { ask, isReady };
 };
 
 // One for the whole server, so that everything that uses Gemini shares its pauses.

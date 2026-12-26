@@ -277,6 +277,7 @@ const createLiveUpdates = ({ limits, follow = createFollower, logError } = {}) =
       const text = JSON.stringify(message);
       for (const viewer of viewers) send(viewer, text);
     },
+    countViewers: () => viewers.size,
     // The steps of a shutdown, in this order. Viewers who are there still get updates after
     // the first one.
     //

@@ -22,6 +22,7 @@ const createLive = () => {
       updates.publish(id, message);
       balls.publish(id, message);
     },
+    countViewers: () => updates.countViewers() + balls.countViewers(),
     refuseNew: () => {
       updates.refuseNew();
       balls.refuseNew();
