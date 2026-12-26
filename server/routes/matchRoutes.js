@@ -13,6 +13,11 @@ const {
   getCommentary,
 } = require("../controllers/scoreController");
 const { demoToId, getBalls, simulate } = require("../controllers/ballController");
+const {
+  submitPrediction,
+  listOwnPredictions,
+  getLeaderboard,
+} = require("../controllers/predictionController");
 const requireAuth = require("../middleware/requireAuth");
 const requireAdmin = require("../middleware/requireAdmin");
 const requireStrings = require("../middleware/requireStrings");
@@ -28,6 +33,12 @@ router.get("/:id/score", demoToId, getScore);
 router.get("/:id/deliveries", demoToId, getDeliveries);
 router.get("/:id/commentary", demoToId, getCommentary);
 router.get("/:id/balls", getBalls); // "demo" means all demo matches here
+
+router.get("/:id/leaderboard", getLeaderboard); // "demo" means all demo matches here
+
+// Everyone who is logged in
+router.post("/:id/predictions", requireAuth, demoToId, submitPrediction);
+router.get("/:id/predictions", requireAuth, listOwnPredictions);
 
 // Admins only
 const adminOnly = [requireAuth, requireAdmin];

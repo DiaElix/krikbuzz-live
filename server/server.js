@@ -287,7 +287,13 @@ const startServer = async () => {
     if (usesSimulator) {
       const { createSimulator } = require("./simulator"); // not loaded if it is off
       const { keepRunning } = require("./simulator/keepRunning");
-      const simulator = keepRunning(() => createSimulator({ onTurn: live.wake }));
+      const { createSettler } = require("./services/predictions");
+      const settler = createSettler({ publish: live.publish });
+      const onTurn = () => {
+        live.wake(); // first, so that viewers get the ball at once
+        settler.wake();
+      };
+      const simulator = keepRunning(() => createSimulator({ onTurn }));
       app.locals.simulator = simulator; // for POST /api/matches/:id/simulate
       shutDownOnSignals(finishRequests, simulator, live);
       simulator.start(); // never rejects, and the API does not wait for it

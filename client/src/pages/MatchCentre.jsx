@@ -74,7 +74,7 @@ export default function MatchCentre() {
   const { id } = useParams()
   const [searchParams] = useSearchParams()
   const matchId = id || DEMO_MATCH_ID
-  const { phase, match, balls, notes, error, isRetrying, live, isSampleMode, retry } =
+  const { phase, match, balls, notes, error, isRetrying, live, leaderboard, isSampleMode, retry } =
     useMatchSocket(matchId, { sample: searchParams.get('sample') === '1' })
   const { isAuthenticated } = useAuth()
 
@@ -97,11 +97,6 @@ export default function MatchCentre() {
       </main>
     )
   }
-
-  const innings = match?.innings?.find(
-    (i) => i.number === match?.currentInnings
-  ) || match?.innings?.[0]
-  const nextOver = innings ? Math.floor(innings.overs || 0) : null
 
   return (
     <main className="mx-auto max-w-6xl px-4 py-6">
@@ -131,11 +126,11 @@ export default function MatchCentre() {
         <div className="space-y-4">
           <PredictionPanel
             matchId={matchId}
-            innings={innings}
-            over={nextOver}
+            nextOver={match.nextOver ?? null}
+            leaderboard={leaderboard}
             isSampleMode={isSampleMode}
           />
-          <Leaderboard matchId={matchId} />
+          <Leaderboard matchId={matchId} latest={leaderboard} />
           <ChatPanel matchId={matchId} isAuthenticated={isAuthenticated} />
           <AskMatch matchId={matchId} />
         </div>

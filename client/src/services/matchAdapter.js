@@ -6,6 +6,7 @@
 const TEAM_COLORS = ['#2bdb8d', '#2e90fa']
 const BALLS_PER_OVER = 6
 const RECENT_OVERS = 6
+const OVERS = 20 // in a T20 innings
 
 const EXTRAS = { wide: 'wide', noBall: 'no-ball', bye: 'bye', legBye: 'leg-bye' }
 const EXTRA_LABELS = { wide: 'wd', 'no-ball': 'nb', bye: 'b', 'leg-bye': 'lb' }
@@ -53,7 +54,18 @@ export function toMatch({ match, innings, current }) {
       target: isCurrent(entry, current) ? current.target : null,
     })),
     currentInnings: current?.inningsNumber ?? match.currentInnings,
+    nextOver: match.status === 'live' ? nextOverOf(innings, current) : null,
   }
+}
+
+// The next over that has not started, as { innings, over } with 0 for the first over, or null.
+// Between two overs nobody is bowling. The server has the same rule (services/predictions.js).
+function nextOverOf(innings, current) {
+  const entry = innings.find((one) => isCurrent(one, current))
+  if (entry?.balls == null) return null
+  const over = Math.floor(entry.balls / BALLS_PER_OVER) + (current.bowler ? 1 : 0)
+  if (over < OVERS) return { innings: entry.inningsNumber, over }
+  return entry.inningsNumber === 1 ? { innings: 2, over: 0 } : null
 }
 
 const isCurrent = (entry, current) =>

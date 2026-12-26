@@ -78,6 +78,7 @@ test("db name is opt-in; server starts and answers", async () => {
     "Innings",
     "Match",
     "Player",
+    "Prediction",
     "Simulation",
     "Team",
     "User",

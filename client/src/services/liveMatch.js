@@ -219,6 +219,7 @@ export const LOADING = {
   error: null,
   isRetrying: false,
   live: 'off',
+  leaderboard: null, // the newest one that was sent, or null
 }
 
 /**
@@ -391,6 +392,8 @@ export function openMatch({ api, id, onChange, describeError, baseDelay, maxDela
     connection = connect({
       position: () => ({ matchId: data.matchId, after: data.deliveries.length }),
       onMessage: (message) => {
+        // It has nothing to do with the balls, so it does not wait for them.
+        if (message.type === 'leaderboard') return change({ leaderboard: message.leaderboard })
         const work = { subscribed: onSubscribed, update: onUpdate, resync: onResync }[message.type]
         const onError = message.type === 'resync' ? planRecovery : () => connection.fail()
         enqueue((options, own) => work(message, options, own), onError)

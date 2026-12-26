@@ -3,7 +3,8 @@
 //
 // The viewer sends nothing. It first gets every ball after "since", in order, and then each
 // new ball. Every ball is one message: { "type": "ball", "seq": 123, ... }, as in
-// GET /api/matches/:id/balls. To reconnect, open the address again with the last seq.
+// GET /api/matches/:id/balls. A new leaderboard comes as
+// { "type": "leaderboard", "matchId", "leaderboard" }. To reconnect, open the address again with the last seq.
 //
 // HOW NO BALL IS LOST OR REPEATED: one feed reads the new demo balls for all viewers, and
 // "feed.last" is the seq up to which it has sent them. A new viewer is given the saved balls
@@ -232,6 +233,13 @@ const createBallStream = ({
       if (!feed) return;
       feed.isWoken = true;
       feed.endPause();
+    },
+    // Everyone gets this at once, also those who are still catching up on balls.
+    publish: (id, message) => {
+      const text = JSON.stringify(message);
+      for (const viewer of viewers) {
+        if (viewer.id === id && isOpen(viewer)) viewer.socket.send(text, () => {});
+      }
     },
     refuseNew: () => {
       isClosing = true;

@@ -1,7 +1,8 @@
 import { useEffect, useState } from 'react'
 import { matchApi, getErrorMessage } from '../services/api'
 
-export default function Leaderboard({ matchId }) {
+// `latest` is the newest leaderboard that the server sent by itself, or null.
+export default function Leaderboard({ matchId, latest }) {
   const [rows, setRows] = useState([])
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState(null)
@@ -32,6 +33,13 @@ export default function Leaderboard({ matchId }) {
     }
   }, [matchId])
 
+  useEffect(() => {
+    if (!latest) return
+    setRows(latest)
+    setError(null)
+    setLoading(false)
+  }, [latest])
+
   return (
     <section className="card card-pad" aria-label="Prediction leaderboard">
       <h2 className="card-title mb-3">Leaderboard</h2>
@@ -42,10 +50,10 @@ export default function Leaderboard({ matchId }) {
             <div key={i} className="h-9 animate-pulse rounded-md bg-night-800" />
           ))}
         </div>
-      ) : error ? (
+      ) : error && rows.length === 0 ? (
         <p role="alert" className="text-sm text-error-light">{error}</p>
       ) : rows.length === 0 ? (
-        <p className="text-sm text-night-400">No predictions yet. Be the first to score points.</p>
+        <p className="text-sm text-night-400">No scored predictions yet. Predict the next over to be the first.</p>
       ) : (
         <table className="w-full text-sm">
           <thead>
@@ -58,7 +66,7 @@ export default function Leaderboard({ matchId }) {
           </thead>
           <tbody className="divide-y divide-night-800/70">
             {rows.map((row, index) => (
-              <tr key={row._id || row.name || index} className="text-night-200">
+              <tr key={row.userId || index} className="text-night-200">
                 <td className="py-2 pr-2 font-mono font-bold text-pitch-400">{row.rank ?? index + 1}</td>
                 <td className="py-2 pr-2 font-medium text-white">{row.name || row.username || '—'}</td>
                 <td className="py-2 pr-2 text-right font-mono">{row.points ?? 0}</td>

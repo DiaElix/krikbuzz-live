@@ -315,11 +315,11 @@ test("nothing is written before the next ball is due", async () => {
   assert.equal((await play()).sequence, 2);
 });
 
-test("the next ball is due 2.5 s after the start, and at least 1 s after the work", async (t) => {
-  assert.deepEqual([TURN_EVERY, MIN_GAP], [2500, 1000]);
+test("the next ball is due 2.2 s after the start, and at least 1 s after the work", async (t) => {
+  assert.deepEqual([TURN_EVERY, MIN_GAP], [2200, 1000]);
   const cases = [
-    [0, 2500],
-    [300, 2500],
+    [0, 2200],
+    [300, 2200],
     [1500, 2500],
     [2000, 3000],
     [3000, 4000],

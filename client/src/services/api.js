@@ -106,6 +106,7 @@ export const matchApi = {
   getTeam: (id, options) => api.get(`/api/teams/${id}`, options),
   submitPrediction: (id, { innings, over, bucket }) =>
     api.post(`/api/matches/${id}/predictions`, { innings, over, bucket }),
+  getPredictions: (id) => api.get(`/api/matches/${id}/predictions`),
   getLeaderboard: (id) => api.get(`/api/matches/${id}/leaderboard`),
   postChat: (id, text) => api.post(`/api/matches/${id}/chat`, { text }),
   ask: (id, question) => api.post(`/api/matches/${id}/ask`, { question }),

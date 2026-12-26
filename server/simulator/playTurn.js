@@ -17,7 +17,7 @@ const text = require("./commentary");
 //
 // This is a pace to aim for, not a promise. The schedule is saved just before the commit,
 // so a slow commit shortens the next gap, and slow work makes the gap longer.
-const TURN_EVERY = 2500; // milliseconds, from start to start
+const TURN_EVERY = 2200; // milliseconds, from start to start. Viewers must get a ball every 3 s.
 const MIN_GAP = 1000; // milliseconds, from the end of the work to the next start
 
 const VENUE = "Demo Oval";

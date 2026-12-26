@@ -32,7 +32,8 @@ const watch = (index, since) => {
       if (socket !== viewer.socket) return; // it has left this connection
       const now = Date.now();
       const message = JSON.parse(data);
-      if (message.type !== "ball") return problems.push(`viewer ${index} got: ${data}`);
+      if (message.type === "error") return problems.push(`viewer ${index} got: ${data}`);
+      if (message.type !== "ball") return; // such as a new leaderboard
       if (message.seq !== viewer.last + 1) {
         problems.push(`viewer ${index} got ${message.seq} after ${viewer.last}`);
       }

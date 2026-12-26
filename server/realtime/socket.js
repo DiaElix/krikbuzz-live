@@ -271,6 +271,12 @@ const createLiveUpdates = ({ limits, follow = createFollower, logError } = {}) =
     },
     // Call this after a ball was saved. Without it, viewers get the ball a little later.
     wake: () => follower.wake(),
+    // Sends another message, such as { type: "leaderboard" }. All viewers here watch the demo.
+    publish: (id, message) => {
+      if (id !== "demo") return;
+      const text = JSON.stringify(message);
+      for (const viewer of viewers) send(viewer, text);
+    },
     // The steps of a shutdown, in this order. Viewers who are there still get updates after
     // the first one.
     //

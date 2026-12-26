@@ -1,40 +1,68 @@
-import { useEffect, useState } from 'react'
+import { useCallback, useEffect, useState } from 'react'
+import { Link } from 'react-router-dom'
 import { matchApi, getErrorMessage } from '../services/api'
 import { PREDICTION_BUCKETS } from '../config'
 import { useAuth } from '../context/AuthContext'
 
-export default function PredictionPanel({ matchId, innings, over, isSampleMode }) {
+const labelOf = (id) => PREDICTION_BUCKETS.find((bucket) => bucket.id === id)?.label ?? id
+
+function resultText({ over, bucket, status, points, overRuns }) {
+  const start = `Over ${over + 1}: you said ${labelOf(bucket)}`
+  if (status === 'scored') return `${start}, it was ${overRuns}. ${points > 0 ? `+${points}` : 'No'} points`
+  if (status === 'void') return `${start}, but it was never bowled.`
+  return `${start}. Waiting for the result.`
+}
+
+// `nextOver` is { innings, over } or null. The server decides whether it is still open.
+// `leaderboard` changes when an over was scored, and then the results are loaded again.
+export default function PredictionPanel({ matchId, nextOver, leaderboard, isSampleMode }) {
   const { isAuthenticated } = useAuth()
   const [selected, setSelected] = useState(null)
   const [submitting, setSubmitting] = useState(false)
-  const [feedback, setFeedback] = useState(null) // { type: 'success' | 'error', text }
+  const [error, setError] = useState(null)
+  const [predictions, setPredictions] = useState([]) // the fan's own, newest first
 
-  // Lock predictions for overs that have already started or finished.
-  const overStarted = over != null && innings != null && over <= Math.floor(innings.overs || 0)
-  const locked = overStarted || isSampleMode
+  const { innings, over } = nextOver ?? {}
+  const canLoad = isAuthenticated && !isSampleMode
+
+  const load = useCallback(async () => {
+    const { data } = await matchApi.getPredictions(matchId)
+    return Array.isArray(data?.predictions) ? data.predictions : []
+  }, [matchId])
 
   useEffect(() => {
-    setFeedback(null)
+    if (!canLoad) {
+      setPredictions([])
+      return
+    }
+    let isCurrent = true
+    // Without this list a fan can still predict, so a failure is not shown.
+    load().then((list) => isCurrent && setPredictions(list), () => {})
+    return () => {
+      isCurrent = false
+    }
+  }, [canLoad, load, leaderboard])
+
+  useEffect(() => {
+    setError(null)
     setSelected(null)
-  }, [over, innings?.number])
+  }, [innings, over])
+
+  // The newest one is enough: an older match can have had the same over.
+  const [latest] = predictions
+  const mine = latest?.status === 'open' && latest.innings === innings && latest.over === over ? latest : null
+  const past = predictions.filter((prediction) => prediction !== mine).slice(0, 3)
 
   async function handleSubmit(event) {
     event.preventDefault()
-    if (!selected || submitting) return
+    if (!selected || submitting || !nextOver) return
     setSubmitting(true)
-    setFeedback(null)
+    setError(null)
     try {
-      await matchApi.submitPrediction(matchId, {
-        innings: innings?.number,
-        over,
-        bucket: selected,
-      })
-      setFeedback({
-        type: 'success',
-        text: `Prediction locked in: ${selected} runs in over ${over + 1}.`,
-      })
-    } catch (error) {
-      setFeedback({ type: 'error', text: getErrorMessage(error) })
+      const { data } = await matchApi.submitPrediction(matchId, { innings, over, bucket: selected })
+      setPredictions((list) => [data.prediction, ...list])
+    } catch (err) {
+      setError(getErrorMessage(err))
     } finally {
       setSubmitting(false)
     }
@@ -44,7 +72,7 @@ export default function PredictionPanel({ matchId, innings, over, isSampleMode }
     <section className="card card-pad" aria-label="Over predictions">
       <div className="mb-4 flex items-center justify-between">
         <h2 className="card-title">Predict next over</h2>
-        {over != null && (
+        {nextOver && (
           <span className="rounded-md bg-night-800 px-2 py-1 font-mono text-xs text-pitch-400">
             Over {over + 1}
           </span>
@@ -53,20 +81,24 @@ export default function PredictionPanel({ matchId, innings, over, isSampleMode }
 
       {!isAuthenticated ? (
         <p className="text-sm text-night-300">
-          <span className="font-medium text-pitch-400">Log in</span> to predict the next over and
-          climb the leaderboard.
+          <Link to="/login" className="font-medium text-pitch-400 underline">Log in</Link> to predict
+          the next over and climb the leaderboard.
         </p>
-      ) : locked ? (
-        <p className="rounded-lg border border-ember-700/40 bg-ember-900/20 px-3 py-2.5 text-sm text-ember-200">
-          {isSampleMode
-            ? 'Predictions need the live backend connection.'
-            : `Predictions for over ${over + 1} are locked — the over has begun.`}
+      ) : isSampleMode ? (
+        <p className="text-sm text-night-300">Predictions need the live backend connection.</p>
+      ) : !nextOver ? (
+        <p className="text-sm text-night-300">
+          There is no over to predict right now. Predictions open again when the next match starts.
+        </p>
+      ) : mine ? (
+        <p role="status" className="rounded-lg bg-pitch-900/40 px-3 py-2.5 text-sm text-pitch-200">
+          Locked in: {labelOf(mine.bucket)} in over {over + 1}.
         </p>
       ) : (
         <form onSubmit={handleSubmit}>
           <fieldset>
             <legend className="mb-2 text-sm text-night-300">
-              How many runs will be scored in over {over + 1}?
+              How many runs will be scored in over {over + 1}? It locks when that over starts.
             </legend>
             <div className="grid gap-2 sm:grid-cols-3">
               {PREDICTION_BUCKETS.map((bucket) => {
@@ -74,7 +106,7 @@ export default function PredictionPanel({ matchId, innings, over, isSampleMode }
                 return (
                   <label
                     key={bucket.id}
-                    className={`cursor-pointer rounded-lg border px-3 py-2.5 text-center transition-colors duration-150 ${
+                    className={`cursor-pointer rounded-lg border px-3 py-2.5 text-center transition-colors duration-150 focus-within:ring-2 focus-within:ring-pitch-400 ${
                       active
                         ? 'border-pitch-500 bg-pitch-500/10 text-pitch-300'
                         : 'border-night-700 bg-night-850 text-night-200 hover:border-night-600'
@@ -98,27 +130,24 @@ export default function PredictionPanel({ matchId, innings, over, isSampleMode }
             </div>
           </fieldset>
 
-          {feedback && (
-            <p
-              role="status"
-              className={`mt-3 rounded-lg px-3 py-2 text-sm ${
-                feedback.type === 'success'
-                  ? 'bg-pitch-900/40 text-pitch-200'
-                  : 'bg-error/15 text-error-light'
-              }`}
-            >
-              {feedback.text}
+          {error && (
+            <p role="alert" className="mt-3 rounded-lg bg-error/15 px-3 py-2 text-sm text-error-light">
+              {error}
             </p>
           )}
 
-          <button
-            type="submit"
-            className="btn-primary mt-4 w-full"
-            disabled={!selected || submitting}
-          >
+          <button type="submit" className="btn-primary mt-4 w-full" disabled={!selected || submitting}>
             {submitting ? 'Submitting…' : 'Submit prediction'}
           </button>
         </form>
+      )}
+
+      {canLoad && past.length > 0 && (
+        <ul className="mt-4 space-y-1.5 border-t border-night-800 pt-3 text-xs text-night-300" aria-label="Your latest predictions">
+          {past.map((prediction) => (
+            <li key={prediction._id}>{resultText(prediction)}</li>
+          ))}
+        </ul>
       )}
     </section>
   )

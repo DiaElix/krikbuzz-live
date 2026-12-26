@@ -16,6 +16,12 @@ const createLive = () => {
       updates.wake();
       balls.wake();
     },
+    // Sends anything else to the viewers of a match, for example a new leaderboard. "id" is a
+    // match ID or "demo", as the viewer asked for it.
+    publish: (id, message) => {
+      updates.publish(id, message);
+      balls.publish(id, message);
+    },
     refuseNew: () => {
       updates.refuseNew();
       balls.refuseNew();

@@ -202,3 +202,22 @@ test('the run rate counts balls, not whole overs', () => {
   assert.equal(runRate({ runs: 6, balls: null, overs: null }), '—')
   assert.equal(runRate(undefined), '0.00')
 })
+
+test('the next over is the one that has not started', () => {
+  const next = ({ number = 1, balls, bowler = null, status = 'live' }) =>
+    toMatch({
+      match: { team1: null, team2: null, status },
+      innings: [{ inningsId: 'x', inningsNumber: number, balls }],
+      current: { inningsNumber: number, bowler, target: null },
+    }).nextOver
+  const bowler = { _id: 'b', name: 'B' }
+  assert.deepEqual(next({ balls: 0 }), { innings: 1, over: 0 })
+  assert.deepEqual(next({ balls: 0, bowler }), { innings: 1, over: 1 }) // only a wide so far
+  assert.deepEqual(next({ balls: 5, bowler }), { innings: 1, over: 1 })
+  assert.deepEqual(next({ balls: 6 }), { innings: 1, over: 1 }) // between two overs
+  assert.deepEqual(next({ balls: 113, bowler }), { innings: 1, over: 19 })
+  assert.deepEqual(next({ balls: 114, bowler }), { innings: 2, over: 0 })
+  assert.equal(next({ number: 2, balls: 114, bowler }), null)
+  assert.equal(next({ balls: 5, bowler, status: 'completed' }), null)
+  assert.equal(next({ balls: null, bowler }), null)
+})

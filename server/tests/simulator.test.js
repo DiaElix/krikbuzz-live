@@ -88,7 +88,7 @@ const build = (turns = [], options = {}) => {
 const ball = ({ work = 0, commit = 0, ...result } = {}) => async () => {
   const startedAt = Date.now();
   if (work > 0) await sleep(work);
-  const nextBallAt = new Date(Math.max(startedAt + 2500, Date.now() + 1000));
+  const nextBallAt = new Date(Math.max(startedAt + 2200, Date.now() + 1000));
   if (commit > 0) await sleep(commit);
   return { match: "m1", isNewMatch: false, isMatchOver: false, nextBallAt, ...result };
 };
@@ -151,12 +151,12 @@ const checkBalls = () => {
 test("the next turn waits for nextBallAt, and at least 1 s after the commit", async (t) => {
   const cases = [
     // [turn, when the next one begins]
-    [ball(), 2525],
-    [ball({ work: 300 }), 2525],
-    [ball({ work: 1500 }), 2525],
+    [ball(), 2225],
+    [ball({ work: 300 }), 2225],
+    [ball({ work: 1200 }), 2225],
     [ball({ work: 2000 }), 3025],
     [ball({ work: 3000, commit: 100 }), 4100],
-    [ball({ commit: 1400 }), 2525],
+    [ball({ commit: 1200 }), 2225],
     [ball({ commit: 2000 }), 3000],
     [ball({ commit: 5000 }), 6000],
     [notDue, 1000],
@@ -197,7 +197,7 @@ test("after a long pause of the program, one turn is played and not many", async
   t.mock.timers.tick(60 * 60 * 1000); // as if the computer had slept for an hour
   await settle();
   assert.equal(times.length, 2);
-  await advance(t, 2500);
+  await advance(t, 2200);
   assert.equal(times.length, 2);
   await advance(t, 25);
   assert.equal(times.length, 3);
@@ -209,7 +209,7 @@ test("a clock that is moved back does not cause a very long wait", async (t) => 
   const hour = 60 * 60 * 1000;
   const { simulator, times } = build([ball()], { clock: () => Date.now() - hour });
   simulator.start();
-  await advance(t, 2500);
+  await advance(t, 2200);
   assert.equal(times.length, 1);
   await advance(t, 25);
   assert.equal(times.length, 2);
@@ -225,7 +225,7 @@ test("failed turns are tried again after 1, 2, 4... up to 30 s, until one succee
   const { simulator, times, logs, errors } = build(turns);
   simulator.start();
   await advance(t, 101000, 100);
-  await advance(t, 2525);
+  await advance(t, 2225);
   const waits = times.slice(1).map((time, index) => time - times[index]);
   assert.deepEqual(waits.slice(0, 9), [
     ...[1000, 2000, 4000, 8000, 16000, 30000, 30000],
@@ -245,7 +245,7 @@ test("a SimulatorError stops the simulator for good", async (t) => {
   const problem = new SimulatorError("The scores are damaged", { cause: new Error(SECRET) });
   const { simulator, times, errors } = build([ball(), fails(problem), ball()]);
   const ended = simulator.start();
-  await advance(t, 2525);
+  await advance(t, 2225);
   await ends(ended); // its promise ends, and does not reject
   await advance(t, 10 * 60 * 1000, 1000);
   simulator.start();
@@ -277,7 +277,7 @@ test("strange errors and a broken log do not stop the match", async (t) => {
   const turns = [ball({ isNewMatch: true }), fails(new Error("x")), ball()];
   const silent = build(turns, { log: broken, logError: broken });
   silent.simulator.start();
-  await advance(t, 2525 + 1000);
+  await advance(t, 2225 + 1000);
   assert.equal(silent.times.length, 3);
   await ends(silent.simulator.stop());
 });
@@ -293,7 +293,7 @@ test("only starts, ends and problems are logged, not each ball", async (t) => {
   ];
   const { simulator, logs, errors } = build(turns);
   simulator.start();
-  await advance(t, 5 * 2525);
+  await advance(t, 5 * 2225);
   await ends(simulator.stop());
   assert.deepEqual(logs, [
     "Simulator: started",
@@ -505,7 +505,7 @@ test("an error while announcing a ball does not stop the match", async (t) => {
   };
   const { simulator, times, errors } = build([ball(), ball(), ball()], { onTurn });
   simulator.start();
-  await advance(t, 7000);
+  await advance(t, 6000);
   assert.equal(times.length, 3); // no turn is tried again, and none is left out
   assert.equal(errors.length, 3);
   assert.doesNotMatch(errors.join(), NO_SECRETS);
@@ -584,7 +584,7 @@ test("a whole short match, and the start of the next one", async (t) => {
   const onTurn = () => toldAt.push(db.docs.Delivery.length);
   const { simulator, logs, errors } = build([], { play: realPlay, check: inspect, onTurn });
   simulator.start();
-  await advance(t, 20 * 2525 + 100); // 10 balls for each innings
+  await advance(t, 20 * 2225 + 100); // 10 balls for each innings
   await ends(simulator.stop());
   // Once for each ball, and always after it was saved
   assert.deepEqual(toldAt, Array.from({ length: 21 }, (_, i) => i + 1));
@@ -627,7 +627,7 @@ test("two simulators share a match without a repeated ball, and one can take ove
   await advance(t, 30000);
   const waits = saved.slice(before - 1).map((time, i, all) => (i > 0 ? time - all[i - 1] : 0));
   assert.ok(saved.length >= before + 11);
-  assert.ok(Math.max(...waits) <= 2500 + 1000 + 50, `waited ${Math.max(...waits)}`);
+  assert.ok(Math.max(...waits) <= 2200 + 1000 + 50, `waited ${Math.max(...waits)}`);
   checkBalls();
   assert.deepEqual([...one.errors, ...two.errors], []);
   await ends(two.simulator.stop());
@@ -1292,7 +1292,7 @@ test("only a WebSocket request for /ws leaves Express", async (t) => {
 });
 
 // A server with the real playTurn, simulator and live updates, and one viewer who has ball 1.
-// The first ball was played at the time 0, and the next one is played at 2525. "steps" lists
+// The first ball was played at the time 0, and the next one is played at 2225. "steps" lists
 // what happened, and "looks" when the follower looked at the database.
 //
 // If "isTold" is false, the simulator does not announce its balls. Then a ball is found only
@@ -1357,7 +1357,7 @@ const startLive = async (t, { play = realPlay, isTold = true, disconnect } = {})
   };
   // Moves the clock until ball 2 is being played, and then starts the shutdown.
   const signalDuringTurn = async () => {
-    await advance(t, 2550);
+    await advance(t, 2250);
     steps.length = 0;
     looks.length = 0;
     state.signals.SIGINT[0]();
@@ -1365,13 +1365,13 @@ const startLive = async (t, { play = realPlay, isTold = true, disconnect } = {})
   };
   return { ...state, port, steps, looks, viewer, signalDuringTurn };
 };
-const SECOND = 2525; // when the turn of ball 2 begins
+const SECOND = 2225; // when the turn of ball 2 begins
 
 test("a viewer gets each ball of the real simulator once and in order", async (t) => {
   const { viewer, looks, errors, signals, exits } = await startLive(t);
   for (let count = 1; count <= 6; count++) {
-    await advance(t, 2525);
-    assert.equal(looks.at(-1), count * 2525); // because the simulator announced it
+    await advance(t, 2225);
+    assert.equal(looks.at(-1), count * 2225); // because the simulator announced it
     await until(() => viewer.balls().length >= count, `ball ${count + 1} arrives`);
   }
   assert.deepEqual(viewer.balls(), [2, 3, 4, 5, 6, 7]);
@@ -1476,7 +1476,7 @@ test("a failed turn before the shutdown rules out the last look too", async (t) 
     return turns === 1 ? realPlay() : null;
   };
   const { signals, looks, viewer, exits } = await startLive(t, { play });
-  await advance(t, 3650); // ball 2 at 2525 failed, and then one turn was not due
+  await advance(t, 3350); // ball 2 at 2225 failed, and then one turn was not due
   assert.equal(turns, 3);
   looks.length = 0;
   signals.SIGINT[0]();
@@ -1549,7 +1549,7 @@ test("a turn that is still open after 5 s is not waited for, and never announced
   await advance(t, 25);
   assert.deepEqual(exits, [1]); // after 5.9 s
   // No look at the end of the 5 s, and no regular one after it
-  assert.ok(looks.every((time) => time < 2550 + 5000), String(looks));
+  assert.ok(looks.every((time) => time < 2250 + 5000), String(looks));
   assert.deepEqual(viewer.balls(), []);
   assert.deepEqual(errors, ["Server stopped before everything had finished"]);
   await advance(t, 60000, 1000);

@@ -48,6 +48,9 @@ const CHECKS = {
   resync: ({ matchId, lastSequence }) =>
     (matchId === null || isMatchId(matchId)) && isCount(lastSequence),
 
+  // The demo's new leaderboard, after an over was scored.
+  leaderboard: ({ leaderboard }) => Array.isArray(leaderboard) && leaderboard.every(isRecord),
+
   error: () => true,
 }
 
@@ -68,7 +71,7 @@ export function readMessage(text) {
  *
  * - `createSocket(url)` returns a WebSocket
  * - `position()` returns { matchId, after }: the match and the last ball that the page has
- * - `onMessage(message)` gets "subscribed" first, then every "update" and "resync"
+ * - `onMessage(message)` gets "subscribed" first, then every other message
  * - `onLost()` is called when a connection has ended. The next one starts by itself.
  *
  * Returns:
