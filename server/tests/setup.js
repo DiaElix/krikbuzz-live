@@ -6,6 +6,7 @@ process.env.MONGODB_URI = "mongodb://tests-must-not-connect.invalid";
 process.env.MONGODB_DB_NAME = "tests-only";
 process.env.JWT_SECRET = "tests-only-secret-not-used-anywhere-else";
 process.env.SIMULATOR_ENABLED = "false";
+for (const name of ["CORS_ORIGINS", "SERVE_CLIENT", "CLIENT_IP_HEADER", "TRUST_PROXY"]) process.env[name] = "";
 process.env.GEMINI_API_KEY = ""; // and they must never ask Gemini
 
 mongoose.connect = async () => {

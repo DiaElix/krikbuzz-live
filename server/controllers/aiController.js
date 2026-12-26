@@ -1,4 +1,5 @@
 const AppError = require("../utils/AppError");
+const clientAddress = require("../utils/clientAddress");
 const requireAuth = require("../middleware/requireAuth");
 const { findDemoId } = require("./scoreController");
 const { DEMO } = require("../services/balls");
@@ -34,7 +35,7 @@ const knowUser = async (req, res, next) => {
 
 const askMatch = async (req, res) => {
   const question = readQuestion(req.body);
-  const wait = waitFor(req.user ? `user:${req.user._id}` : `address:${req.ip}`);
+  const wait = waitFor(req.user ? `user:${req.user._id}` : `address:${clientAddress(req)}`);
   if (wait > 0) {
     const seconds = Math.ceil(wait / 1000);
     res.set("Retry-After", String(seconds));

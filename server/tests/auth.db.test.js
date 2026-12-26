@@ -59,7 +59,7 @@ test("register, login and /me work with a real database", { skip }, async () => 
   assert.equal(user.email, "asha@example.com");
 
   const stored = await User.collection.findOne({ email: user.email });
-  assert.match(stored.password, /^\$2[aby]\$12\$/);
+  assert.match(stored.password, /^\$2[aby]\$10\$/);
   assert.equal((await User.findById(user._id)).password, undefined);
 
   const [loginStatus, login] = await post("/login", details);

@@ -124,7 +124,9 @@ const createSummarizer = ({ logError = (line) => console.error(line), ...options
       }
     } catch (error) {
       // The one made in code is saved already, or readSummaries makes it.
-      if (error?.name !== "GeminiError") logError(`Innings summary: ${describeError(error)}`);
+      // During a shutdown, the database may have been closed while Gemini was still writing.
+      const isClosed = mongoose.connection.readyState !== 1;
+      if (error?.name !== "GeminiError" && !isClosed) logError(`Innings summary: ${describeError(error)}`);
     }
   };
 };

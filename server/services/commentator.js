@@ -52,7 +52,6 @@ const SCHEMA = {
   },
 };
 
-const wait = (time) => new Promise((resolve) => setTimeout(resolve, time).unref());
 const isConnected = () => mongoose.connection.readyState === 1;
 
 // What Gemini gets of a ball. The template says what happened, after the two names.
@@ -91,6 +90,21 @@ const readLines = async (id) => {
     .map(publicLine);
 };
 
+/** Puts the AI lines into balls from balls.js that follow each other. The others are unchanged. */
+const addLines = async (balls) => {
+  if (balls.length === 0) return balls;
+  const groupOf = ({ seq }) => Math.floor((seq - 1) / SIZE);
+  const range = { $gte: groupOf(balls[0]), $lte: groupOf(balls.at(-1)) };
+  const groups = await LineBatch.find({ _id: range, isDone: true }).lean();
+  const good = groups.flatMap(({ lines }) => lines).filter(({ source }) => source === "ai");
+  const texts = new Map(good.map(({ seq, match, text }) => [`${match}:${seq}`, text]));
+  return balls.map((ball) => {
+    // With the match, because balls of ordinary matches have the same numbers.
+    const text = texts.get(`${ball.matchId}:${ball.seq}`);
+    return text ? { ...ball, commentary: text, commentarySource: "ai" } : ball;
+  });
+};
+
 // Tests pass their own functions and times.
 const createCommentator = ({
   publish,
@@ -108,6 +122,15 @@ const createCommentator = ({
   let isLooking = false;
   let isAsked = false;
   let isOver = false;
+  const working = new Set(); // promises of the groups in work
+  let endAll;
+  const stopped = new Promise((resolve) => {
+    endAll = resolve;
+  });
+  // Both end early if the server stops.
+  const wait = (time) =>
+    Promise.race([new Promise((resolve) => setTimeout(resolve, time).unref()), stopped]);
+  const unlessStopped = (promise) => Promise.race([promise, stopped]);
 
   // Returns the lines that Gemini wrote, by the number of the ball in the group, or why not.
   const askGemini = async (balls) => {
@@ -116,10 +139,12 @@ const createCommentator = ({
     for (let attempt = 1; attempt <= 2 && !isOver; attempt++) {
       if (!(await take("commentary"))) return { reason: "daily share used up" };
       try {
-        const reply = await ask({
+        const answer = ask({
           ...{ instruction: INSTRUCTION, data, schema: SCHEMA, timeout: TIMEOUT },
           ...{ maxTokens: 900, temperature: 0.9, models: MODELS },
         });
+        const reply = await unlessStopped(answer);
+        if (isOver) break;
         if (!Array.isArray(reply)) return { reason: "not usable" };
         return { lines: new Map(reply.map((entry) => [entry?.id, entry?.line])) };
       } catch (error) {
@@ -129,7 +154,7 @@ const createCommentator = ({
       }
       await wait(retryAfter); // it is often overloaded for a moment only
     }
-    return { reason };
+    return { reason: isOver ? "the server stopped" : reason };
   };
 
   const send = (lines) => {
@@ -177,10 +202,14 @@ const createCommentator = ({
     send(result);
   };
 
-  const guard = (work) =>
-    work().catch((error) => {
+  const guard = (work) => {
+    const promise = work().catch((error) => {
       if (!isOver) logError(`Commentary: the templates stay. ${describeError(error)}`);
     });
+    working.add(promise);
+    promise.then(() => working.delete(promise));
+    return promise;
+  };
 
   // Finds the newest group whose balls are all saved. Older ones that were missed stay as they are.
   const look = async () => {
@@ -200,7 +229,8 @@ const createCommentator = ({
       if (isOver || !isConnected()) return;
       const balls = await readGroup(number);
       for (const id of new Set(balls.map(({ matchId }) => matchId))) {
-        await summarize(id, { useAi: hasViewers });
+        if (isOver) return;
+        await unlessStopped(summarize(id, { useAi: hasViewers }));
       }
     });
   };
@@ -223,11 +253,15 @@ const createCommentator = ({
 
   return {
     wake,
-    stop: () => {
+    // Starts nothing more. The promise ends when no group is in work any more. That is soon, because
+    // the balls that Gemini has not answered for keep their templates.
+    stop: async () => {
       isOver = true;
       clearInterval(timer);
+      endAll();
+      await Promise.all(working);
     },
   };
 };
 
-module.exports = { createCommentator, readLines, SIZE };
+module.exports = { createCommentator, addLines, readLines, SIZE };

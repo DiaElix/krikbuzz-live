@@ -1,0 +1,30 @@
+# Tells Render how to build and run the whole app: one server with the page, /api and /ws.
+# Render asks for the values marked "sync: false" when it creates the service. They are never saved here.
+services:
+  - type: web
+    name: krikbuzz-live
+    runtime: node
+    region: singapore # the closest one to the database in Mumbai. It cannot be changed later.
+    plan: free # it sleeps after 15 minutes without requests, and then needs about a minute to wake
+    buildCommand: npm ci --include=dev --prefix client && npm run build --prefix client && npm ci --omit=dev --prefix server
+    startCommand: node server/server.js
+    healthCheckPath: /api/health
+    envVars:
+      - key: NODE_VERSION
+        value: 26.15.1
+      - key: MONGODB_URI
+        sync: false
+      - key: GEMINI_API_KEY
+        sync: false
+      - key: JWT_SECRET
+        generateValue: true
+      - key: MONGODB_DB_NAME
+        value: krikbuzz
+      - key: SIMULATOR_ENABLED
+        value: "true"
+      - key: SERVE_CLIENT
+        value: "true"
+      - key: CLIENT_IP_HEADER
+        value: cf-connecting-ip
+      - key: CORS_ORIGINS # the word localhost, a comma, and the Vercel address
+        sync: false

@@ -332,10 +332,10 @@ test("the second model is asked if the first one does not answer", async () => {
     assert.deepEqual(state.requests.map(({ url }) => /first|second/.exec(url)[0]), models);
   }
   // Both together never take longer than the timeout, and a pause is only for one model.
-  const state = build(never, { models, timeout: 100 });
+  const state = build(never, { models, timeout: 1000 });
   const start = Date.now();
   assert.equal(await state.moderate("a"), false);
-  assert.ok(Date.now() - start < 300);
+  assert.ok(Date.now() - start < 1200);
   state.reply = () => (state.requests.at(-1).url.includes("first") ? status(429) : answer(bad));
   for (let i = 0; i < 3; i++) assert.equal(await state.moderate("a"), true);
   const asked = state.requests.slice(2).map(({ url }) => /first|second/.exec(url)[0]);

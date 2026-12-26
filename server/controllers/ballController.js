@@ -3,6 +3,7 @@ const AppError = require("../utils/AppError");
 const Match = require("../models/Match");
 const { findDemoId } = require("./scoreController");
 const { DEMO, ballsAfter, readSince } = require("../services/balls");
+const { addLines } = require("../services/commentator");
 
 // Lets the other match routes accept "demo": it becomes the ID of the match that the
 // simulator plays, or played last.
@@ -16,7 +17,8 @@ const demoToId = async (req, res, next) => {
 };
 
 // Every ball after ?since=. The demo never ends, so its list can be very long. It is sent
-// while it is read, and is never held in memory as a whole.
+// while it is read, and is never held in memory as a whole. "commentary" is the AI line of a ball
+// if there is one, and "commentarySource" says so: "ai" or "template".
 const getBalls = async (req, res) => {
   const { id } = req.params;
   const since = readSince(req.query.since);
@@ -29,7 +31,11 @@ const getBalls = async (req, res) => {
   if (!exists) throw new AppError(404, id === DEMO ? "There is no demo match" : "Match not found");
 
   const batches = ballsAfter(id, since);
-  let batch = await batches.next(); // before the answer begins, so an error is still a 500
+  const readNext = async () => {
+    const { done, value } = await batches.next();
+    return { done, value: done ? null : await addLines(value) };
+  };
+  let batch = await readNext(); // before the answer begins, so an error is still a 500
   res.type("json");
   res.write('{"balls":[');
   for (let isFirst = true; !batch.done; isFirst = false) {
@@ -43,7 +49,7 @@ const getBalls = async (req, res) => {
       res.off("close", leave);
     }
     if (res.destroyed) return;
-    batch = await batches.next(); // an error now cuts the answer off, see errorHandler
+    batch = await readNext(); // an error now cuts the answer off, see errorHandler
   }
   res.end("]}");
 };

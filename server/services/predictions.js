@@ -140,6 +140,8 @@ const loadLeaderboard = async (id) => {
 const createSettler = ({ publish, logError = (line) => console.error(line) }) => {
   let isBusy = false;
   let isAsked = false;
+  let isOver = false;
+  let running = Promise.resolve();
 
   const run = async () => {
     isBusy = true;
@@ -162,8 +164,16 @@ const createSettler = ({ publish, logError = (line) => console.error(line) }) =>
   return {
     wake: () => {
       if (mongoose.connection.readyState !== 1) return; // without a database, nothing is due
+      if (isOver) return;
       isAsked = true;
-      if (!isBusy) run();
+      if (!isBusy) running = run();
+    },
+    // Starts nothing more. The promise ends when the scoring that has begun is saved. Overs that
+    // are left are scored after the next ball, by any server.
+    stop: () => {
+      isOver = true;
+      isAsked = false;
+      return running;
     },
   };
 };

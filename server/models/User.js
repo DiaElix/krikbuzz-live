@@ -1,8 +1,10 @@
 const mongoose = require("mongoose");
 const bcrypt = require("bcryptjs");
 
-// Higher = slower to compute, which makes stolen hashes harder to guess.
-const SALT_ROUNDS = 12;
+// Higher = slower to compute, which makes stolen hashes harder to guess. Each step doubles the work.
+// 10 is the usual minimum. More would hold up the live balls on a host with little CPU. A hash holds
+// its own number, so passwords that were saved with 12 still work.
+const SALT_ROUNDS = 10;
 
 const userSchema = new mongoose.Schema(
   {

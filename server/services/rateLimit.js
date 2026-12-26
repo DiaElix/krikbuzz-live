@@ -15,7 +15,7 @@ const createRateLimit = ({ most, within, clock = Date.now }) => {
 
   // Counts a call and returns 0, or returns how many milliseconds to wait. A refused call
   // does not count. Nothing is awaited here, so calls at the same moment are counted right.
-  return (key) => {
+  const waitFor = (key) => {
     const now = clock();
     sweep(now);
     const times = (calls.get(key) ?? []).filter((time) => time > now - within);
@@ -23,6 +23,8 @@ const createRateLimit = ({ most, within, clock = Date.now }) => {
     calls.set(key, [...times, now]);
     return 0;
   };
+  waitFor.forget = (key) => calls.delete(key);
+  return waitFor;
 };
 
 module.exports = { createRateLimit };

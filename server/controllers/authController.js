@@ -2,10 +2,10 @@ const AppError = require("../utils/AppError");
 const { createToken } = require("../utils/token");
 const User = require("../models/User");
 
-// The hash of a random password that nobody knows. Its "12" must match
+// The hash of a random password that nobody knows. Its "10" must match
 // SALT_ROUNDS in the User model, so that checking it takes equally long.
 const UNKNOWN_USER = new User({
-  password: "$2b$12$rNDCGfe5pOu0yJpbfGvYE.0q.YMiFWk9Bg6vonkZY2GYm0c.EE7lG",
+  password: "$2b$10$7vpR8rOLU5b5JINAAr615OdQudnhTkaR1cxevY3buY4G93CIt1Q6O",
 });
 
 // Fields are listed one by one, so a new field in the model stays private until

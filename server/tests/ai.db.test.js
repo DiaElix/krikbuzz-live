@@ -246,6 +246,24 @@ test("two servers write each line once, and both send it", { skip }, async () =>
   }
   const inOrder = ({ sent }) => sent.flatMap(({ lines }) => lines).sort((a, b) => a.seq - b.seq);
   assert.deepEqual(inOrder(servers[0]), inOrder(servers[1]));
+  // GET /balls has the AI line of a ball if there is one, and says so. Every other ball keeps its own.
+  const { balls } = await get("demo/balls?since=0");
+  const written = new Map(
+    (await LineBatch.find({ isDone: true }).lean())
+      .flatMap(({ lines }) => lines)
+      .filter(({ source }) => source === "ai")
+      .map(({ seq, text }) => [seq, text])
+  );
+  assert.ok(written.size > 0);
+  const deliveries = await Delivery.find().select("match sequence commentary").lean();
+  const own = new Map(deliveries.map((one) => [`${one.match}:${one.sequence}`, one.commentary]));
+  const { seqOffset } = await Match.findById(balls[0].matchId).lean();
+  for (const { seq, matchId, commentary, commentarySource } of balls) {
+    assert.equal(commentarySource, written.has(seq) ? "ai" : "template");
+    if (matchId === balls[0].matchId) {
+      assert.equal(commentary, written.get(seq) ?? own.get(`${matchId}:${seq - seqOffset}`));
+    }
+  }
   // The REST API has the same lines.
   const newest = servers[0].sent.at(-1);
   const { lines } = await get(`${newest.matchId}/lines`);
@@ -367,6 +385,20 @@ test("the last summary can still be read when the next match has started", { ski
   while (!(turn = await play(CAUGHT)).isInningsOver);
   assert.deepEqual(of((await get("demo/summaries")).summaries), [[turn.match, 1]]);
   assert.equal(turn.match === old, false);
+});
+
+test("a server that stops does not wait for Gemini, and its group keeps the templates", { skip }, async () => {
+  const number = await playGroup();
+  const own = build(() => new Promise(() => {})); // Gemini never answers
+  own.commentator.wake();
+  await until(() => own.asked.length > 0, "Gemini is asked");
+  const start = Date.now();
+  await own.commentator.stop();
+  assert.ok(Date.now() - start < 1000);
+  const { isDone, lines } = await LineBatch.findById(number).lean(); // saved before stop() ends
+  assert.equal(isDone, true);
+  assert.ok(lines.every(({ source, reason }) => source === "template" && reason === "the server stopped"));
+  assert.deepEqual(own.errors, []);
 });
 
 test("the daily share is counted for all servers together", { skip }, async () => {

@@ -24,7 +24,7 @@ const valid = {
 
 test("save hashes, compares, hides password, does not rehash", async () => {
   const user = await User.create(valid);
-  assert.match(stored.password, /^\$2[aby]\$12\$/);
+  assert.match(stored.password, /^\$2[aby]\$10\$/);
   assert.equal(stored.email, "test@example.com");
   assert.equal(await user.comparePassword("correct-horse"), true);
   assert.equal(await user.comparePassword("wrong"), false);

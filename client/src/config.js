@@ -1,5 +1,12 @@
-export const API_URL = import.meta.env.VITE_API_URL || 'http://localhost:5000'
-export const WS_URL = import.meta.env.VITE_WS_URL || 'ws://localhost:5000'
+// Where the server is. The two settings are read while the page is built. Without them, a built page
+// uses the address that it came from, which is right if the server itself sends it.
+const withoutSlash = (url) => url.replace(/\/+$/, '')
+const LOCAL = import.meta.env.DEV ? 'http://localhost:5000' : ''
+export const API_URL = withoutSlash(import.meta.env.VITE_API_URL || LOCAL)
+// "http" becomes "ws", and "https" becomes "wss".
+export const WS_URL = withoutSlash(
+  import.meta.env.VITE_WS_URL || API_URL || window.location.origin
+).replace(/^http/, 'ws')
 export const DEMO_MATCH_ID = 'demo'
 
 export const PREDICTION_BUCKETS = [

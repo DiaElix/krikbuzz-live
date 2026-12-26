@@ -153,6 +153,15 @@ test("logging in returns the user and a working token", async () => {
   assert.deepEqual(logged, []);
 });
 
+test("new passwords are saved with cost 10, and older ones with cost 12 still work", async () => {
+  await post("/register", ASHA);
+  assert.equal(bcrypt.getRounds(users[0].password), 10);
+  users[0].password = await bcrypt.hash(PASSWORD, 12);
+  assert.equal((await post("/login", { email: ASHA.email, password: PASSWORD }))[0], 200);
+  assert.deepEqual(await post("/login", { email: ASHA.email, password: "wrong-password" }), WRONG_LOGIN);
+  assert.equal(bcrypt.getRounds(users[0].password), 12); // logging in changes nothing
+});
+
 test("failed logins look the same whether or not the email exists", async () => {
   await post("/register", ASHA);
   const compared = [];

@@ -4,6 +4,9 @@
 // The demo plays one match after another, and there "seq" goes on counting through all of
 // them. Each demo match stores how many balls came before it ("seqOffset"), so a ball has
 // the same seq whether it is asked for with "demo" or with its match's own ID.
+//
+// "commentary" is the simulator's own text here ("template"), because a ball never waits for the
+// AI. The REST API puts the AI line in its place when there is one, see addLines in commentator.js.
 const Match = require("../models/Match");
 const Innings = require("../models/Innings");
 const Delivery = require("../models/Delivery");
@@ -63,6 +66,7 @@ const publicBall = (ball, match, innings, names) => {
     wicketType: ball.wicketType ?? null,
     dismissedPlayer: nameOf(ball.dismissedPlayer),
     commentary: ball.commentary ?? "",
+    commentarySource: "template",
     createdAt: ball.createdAt,
   };
 };
