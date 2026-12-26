@@ -40,6 +40,11 @@ app.get("/", (req, res) => {
   });
 });
 
+// Only says that this server answers. It does not ask the database.
+app.get("/api/health", (req, res) => {
+  res.json({ status: "ok" });
+});
+
 app.use("/api/auth", authRoutes);
 app.use("/api/teams", teamRoutes);
 app.use("/api/matches", matchRoutes);
@@ -262,8 +267,8 @@ const startServer = async () => {
     let finishRequests;
     if (usesSimulator) {
       // Not loaded if the simulator is off, because only its match has live updates.
-      const { createLiveUpdates, isLiveRequest } = require("./realtime/socket");
-      live = createLiveUpdates();
+      const { createLive, isLiveRequest } = require("./realtime/live");
+      live = createLive();
       server = http.createServer({ shouldUpgradeCallback: isLiveRequest }, app);
       server.on("upgrade", live.handleUpgrade);
       finishRequests = trackRequests(server);
@@ -281,7 +286,9 @@ const startServer = async () => {
 
     if (usesSimulator) {
       const { createSimulator } = require("./simulator"); // not loaded if it is off
-      const simulator = createSimulator({ onTurn: live.wake });
+      const { keepRunning } = require("./simulator/keepRunning");
+      const simulator = keepRunning(() => createSimulator({ onTurn: live.wake }));
+      app.locals.simulator = simulator; // for POST /api/matches/:id/simulate
       shutDownOnSignals(finishRequests, simulator, live);
       simulator.start(); // never rejects, and the API does not wait for it
     }

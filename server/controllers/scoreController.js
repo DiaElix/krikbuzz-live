@@ -171,11 +171,15 @@ const lastSequenceOf = ({ deliveryCount, isDemo }) => {
   return deliveryCount;
 };
 
-// The match that the simulator plays, or played last.
-const getDemoMatch = async (req, res) => {
+// The ID of the match that the simulator plays, or played last. Null before the first one.
+const findDemoId = async () => {
   const simulation = await Simulation.findOne({ _id: "demo" }).select("match").lean();
   // Checked here, because Mongoose would report a damaged ID as the user's mistake.
-  const id = idOf(simulation?.match);
+  return idOf(simulation?.match);
+};
+
+const getDemoMatch = async (req, res) => {
+  const id = await findDemoId();
   const match =
     id &&
     (await Match.findOne({ _id: id, isDemo: true })
@@ -386,6 +390,7 @@ const getCommentary = async (req, res) => {
 };
 
 module.exports = {
+  findDemoId,
   getDemoMatch,
   getScore,
   getDeliveries,

@@ -5,7 +5,7 @@ const TOKEN_KEY = 'krikbuzz_token'
 const OLD_USER_KEY = 'krikbuzz_user' // no longer written, only removed
 
 const LOGIN_PATH = '/api/auth/login'
-const REGISTER_PATH = '/api/auth/register'
+const REGISTER_PATH = '/api/auth/signup'
 
 export function getStoredToken() {
   return localStorage.getItem(TOKEN_KEY)

@@ -91,7 +91,7 @@ test("registering creates a user and logs them in", async () => {
   });
   assert.equal(status, 201);
   assert.equal(users.length, 1);
-  const user = { _id: String(users[0]._id), name: "Asha", email: "asha@example.com" };
+  const user = { _id: String(users[0]._id), name: "Asha", email: "asha@example.com", role: "fan" };
   assert.deepEqual(body, { user, token: body.token });
   assert.equal(jwt.decode(body.token).sub, user._id);
   assert.deepEqual(await getMe(body.token), [200, { user }]);

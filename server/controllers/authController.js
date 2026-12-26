@@ -10,7 +10,15 @@ const UNKNOWN_USER = new User({
 
 // Fields are listed one by one, so a new field in the model stays private until
 // it is added here.
-const publicProfile = ({ _id, name, email }) => ({ _id, name, email });
+//
+// The roles are "fan" and "admin". Fans are stored as "user", as they always were, so older
+// accounts need no change. Anything but "admin" counts as a fan, as in requireAdmin.
+const publicProfile = ({ _id, name, email, role }) => ({
+  _id,
+  name,
+  email,
+  role: role === "admin" ? "admin" : "fan",
+});
 
 const loggedIn = (user) => ({
   user: publicProfile(user),

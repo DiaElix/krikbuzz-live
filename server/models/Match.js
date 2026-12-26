@@ -72,7 +72,7 @@ const matchSchema = new mongoose.Schema(
       default: true,
     },
 
-    // The two fields below are set only by the simulator. Only new matches get a
+    // The fields below are set only by the simulator. Only new matches get a
     // default. Otherwise, editing a match saved before these fields existed would
     // also write them to it. In such a match, "missing" means 0 and false.
 
@@ -86,6 +86,14 @@ const matchSchema = new mongoose.Schema(
       },
       min: 0,
       validate: { validator: Number.isInteger, message: "deliveryCount must be a whole number" },
+    },
+
+    // How many demo balls were bowled before this match. Only demo matches have it. Together
+    // with a ball's sequence it gives "seq", which counts through all demo matches.
+    seqOffset: {
+      type: Number,
+      min: 0,
+      validate: { validator: Number.isInteger, message: "seqOffset must be a whole number" },
     },
 
     // True for matches played by the demo simulator.

@@ -103,6 +103,7 @@ const checkMatchFields = (match) => {
     tossWinner: teamIds.includes(textId(match.tossWinner)),
     tossDecision: ["bat", "bowl"].includes(match.tossDecision),
     isSimulated: match.isSimulated === true,
+    seqOffset: Number.isInteger(match.seqOffset) && match.seqOffset >= 0,
     // A finished match's result is compared with its scores in checkFinished.
     result: match.status === "live" ? match.result === "" : typeof match.result === "string",
   };
@@ -135,7 +136,7 @@ const continueMatch = async (matchId, session) => {
   return null;
 };
 
-const startMatch = async (startedAt, random, session) => {
+const startMatch = async ({ turn }, startedAt, random, session) => {
   // Possible if somebody changed the simulation record, or lost it and made a new one.
   const live = await Match.findOne({ isDemo: true, status: "live" })
     .select("_id")
@@ -163,6 +164,8 @@ const startMatch = async (startedAt, random, session) => {
     isSimulated: true,
     isDemo: true,
     deliveryCount: 1, // the ball that this turn plays
+    // Every turn that was saved played one ball, so "turn" counts the balls of all matches.
+    seqOffset: turn - 1,
   });
   await match.save({ session });
 
@@ -534,7 +537,7 @@ const playTurn = async ({ clock = Date.now, random = Math.random } = {}) => {
     const live = await continueMatch(claimed.match, session);
     const game = live
       ? await loadMatch(live, session)
-      : await startMatch(startedAt, random, session);
+      : await startMatch(claimed, startedAt, random, session);
     const { match, innings } = game;
 
     const ready =

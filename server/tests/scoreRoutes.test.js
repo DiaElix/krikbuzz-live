@@ -516,7 +516,7 @@ test("the score shows the match exactly as GET /:id does", async () => {
 });
 
 test("GET /:id/score rejects malformed and unknown IDs", async () => {
-  for (const bad of ["abc", "123", "demo", "%7B%7D"]) {
+  for (const bad of ["abc", "123", "Demo", "%7B%7D"]) {
     const errors = { _id: "Invalid ID" };
     assert.deepEqual(await get(`/${bad}/score`), [400, { message: "Invalid ID", errors }], bad);
   }
