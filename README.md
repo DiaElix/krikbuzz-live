@@ -13,6 +13,7 @@ It runs on a free server. If nobody has used it for 15 minutes, the first visit 
 - **Leaderboard:** updated after each over that somebody predicted.
 - **Fan chat:** abusive messages are refused, and each fan can send 5 messages in 10 seconds.
 - **AI:** livelier commentary, "Ask the Match", and a summary with 3 highlights after each innings.
+- **Voice (bonus):** tap the microphone in "Ask the Match", speak the question, and have the answer read aloud.
 - **Accounts:** watching and asking need no account. Chatting and predicting do.
 
 ## Tech stack
@@ -200,6 +201,8 @@ Then code checks the text before anyone sees it, in [checkText.js](server/servic
 
 If the check fails, or if Gemini is slow or out of quota, fans get the text made in code. Questions about the weather, who will win or other matches get a polite refusal. The check is strict, but no check of free text can be proven perfect.
 
+**Voice:** the browser turns speech into text, and that text goes to the same `ask` route as a typed question. So the same facts and checks apply. No sound goes to our server, but some browsers, such as Chrome, send it to their own speech service. See [voice.js](client/src/services/voice.js).
+
 **Chat:** a word list checks each message first. Then its text goes to Google's Gemini for a second check, without the fan's name. If Gemini does not answer within 3 seconds, only the word list counts.
 
 ## What breaks first at 100,000 fans
@@ -223,5 +226,6 @@ This is worked out from the code and small tests. It was not tested with 100,000
 - **Sometimes more than 3 seconds between balls.** The aim is less than 3. In one live check, one gap was 3.5 seconds. The server had saved the balls on time, so that one arrived late. The cause is not known. In the next 2 minutes, the longest gap was 2.8 seconds.
 - **Full histories right after a restart.** In a local test with 42,000 balls and as little power as the free server, five full histories at once right after a restart caused one gap of 2.9 to 4.2 seconds.
 - **Refused WebSocket connections close late.** For a wrong address, the error message comes at once. On Render the connection then stays open for about 20 seconds and ends with code 1006 instead of 1008. The server cuts it off after 1 second, but this does not seem to get through Render's proxy. The page does not wait for it.
+- **Voice depends on the browser.** It is made for Chrome, Edge and Safari. Firefox cannot do it, so there the page says so and typing still works. The invented player names can be misheard.
 - **Emails are not checked.** Anybody can sign up with an address that is not theirs.
 - **Only the demo match is live.** Other matches can be saved and shown, but nothing plays them.
