@@ -92,7 +92,7 @@ test("before the first ball", { skip }, async () => {
   const upcoming = await Match.create({ team1, team2, format: "T20", venue: "Test Oval", startTime: new Date() });
   const id = String(upcoming._id);
   assert.match((await ask("Who is the top scorer?", { id })).answer, /^No ball has been bowled yet/);
-  assert.match((await ask("Which teams are playing?", { id })).answer, /Demo Comets.*Demo Rockets/);
+  assert.match((await ask("Which teams are playing?", { id })).answer, /India.*Australia/);
   assert.deepEqual([await get(`${id}/lines`), await get(`${id}/summaries`)], [{ lines: [] }, { summaries: [] }]);
 });
 

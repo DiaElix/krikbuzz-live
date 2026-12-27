@@ -198,7 +198,7 @@ test("the first turn starts a match and plays its first ball", async () => {
   const { deliveries, commentary, innings } = checkMatch(match);
   assert.deepEqual([deliveries.length, innings.length], [1, 1]);
   assert.equal(String(deliveries[0]._id), result.delivery);
-  assert.match(commentary[0].text, /^Demo \w+ won the toss and chose to bowl\.$/);
+  assert.match(commentary[0].text, /^(India|Australia) won the toss and chose to bowl\.$/);
   assert.deepEqual([commentary[0].sequence, commentary[0].delivery], [0, null]);
   assert.deepEqual(db.docs.Team.map(({ __v }) => __v), [1, 1]); // both teams were claimed
 });
@@ -241,7 +241,7 @@ test("whole matches are played ball by ball, and each is followed by a new one",
     results.push(match.result);
   }
   for (const result of results) {
-    assert.match(result, /^(Demo \w+ won by \d+ (run|wicket)s?|Match tied)$/);
+    assert.match(result, /^((India|Australia) won by \d+ (run|wicket)s?|Match tied)$/);
   }
   assert.equal(db.docs.Delivery.length, simulation().turn);
 });
@@ -275,9 +275,9 @@ test("the three kinds of result", async () => {
     return matchOf(last).result;
   };
   // All out for 0, and then one run wins it.
-  assert.match(await result(CAUGHT, SINGLE), /^Demo \w+ won by 10 wickets$/);
+  assert.match(await result(CAUGHT, SINGLE), /^(India|Australia) won by 10 wickets$/);
   assert.equal(await result(CAUGHT, CAUGHT), "Match tied");
-  assert.match(await result(SINGLE, CAUGHT), /^Demo \w+ won by 120 runs$/);
+  assert.match(await result(SINGLE, CAUGHT), /^(India|Australia) won by 120 runs$/);
 });
 
 test("the second innings starts with the turn after the first, with a target", async () => {
@@ -291,7 +291,7 @@ test("the second innings starts with the turn after the first, with a target", a
   assert.deepEqual([second.status, second.balls, second.runs], ["in_progress", 0, 0]);
   const pause = db.docs.Commentary.at(-1);
   assert.equal(pause.eventType, "inningsBreak");
-  assert.match(pause.text, /^Demo \w+ finish on 0 for 10\. Demo \w+ need 1 run to win\.$/);
+  assert.match(pause.text, /^(India|Australia) finish on 0 for 10\. (India|Australia) need 1 run to win\.$/);
 
   const start = await next(CAUGHT);
   assert.deepEqual([start.innings, start.sequence, start.isNewMatch], [2, end.sequence + 1, false]);

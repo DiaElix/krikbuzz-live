@@ -86,20 +86,30 @@ const findFacts = (question, facts) => {
       ? 2
       : null;
 
-  // A player of this match by name: "How many runs has Tavi scored?"
-  const asked = facts.filter(({ id }) => {
+  // A player of this match by name: "How many runs has Bumrah scored?" The most parts of the name
+  // win, so "Josh Inglis" is not also Josh Hazlewood.
+  const partsAsked = ({ id }) => {
     const [kind, name] = id.split(":");
-    return name && name.toLowerCase().split(" ").some((part) => new RegExp(`\\b${part}\\b`).test(text)) &&
-      (kind === "bowler") === /\b(?:bowl\w*|wickets?|conceded)\b/.test(text);
-  });
-  if (asked.length > 0) return asked.slice(0, 2);
+    if (!name || (kind === "bowler") !== /\b(?:bowl\w*|wickets?|conceded)\b/.test(text)) return 0;
+    return name.toLowerCase().split(" ").filter((part) => new RegExp(`\\b${part}\\b`).test(text)).length;
+  };
+  const most = Math.max(...facts.map(partsAsked));
+  if (most > 0) return facts.filter((fact) => partsAsked(fact) === most).slice(0, 2);
 
   const topic = TOPICS.find(([pattern]) => pattern.test(text));
   if (!topic) return [];
+  // "India's score" is about the innings in which India bats, "best bowler for India" about the other.
+  // The score begins with the batting team. If both teams are named, neither is meant alone.
+  const named = facts.filter(({ id, text: score }) => {
+    const team = /^score\d$/.test(id) && /^(.+?) (?:are|finished) /.exec(score)?.[1];
+    return team && new RegExp(`\\b${clean(team)}(?:s|n)?\\b`).test(text);
+  });
+  const batted = named.length === 1 ? named[0].innings : null;
+  const ofTeam = batted && topic[1][0] === "bestBowler" ? 3 - batted : batted;
   const find = (id, innings) => facts.find((fact) => fact.id === id || fact.id === `${id}${innings}`);
   if (number !== null && number > newest) return facts.filter(({ id }) => id === "score1");
   for (const id of topic[1]) {
-    const found = find(id, number ?? newest);
+    const found = find(id, number ?? ofTeam ?? newest);
     if (found) return [found];
   }
   // For example the best bowler when the second innings has not started yet.

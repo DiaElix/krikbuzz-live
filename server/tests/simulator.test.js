@@ -416,7 +416,7 @@ test("the check only reads, and a database that is not ready is never played", a
     "missing: index deliveries: match + sequence (unique)": () => connect(Delivery, []),
     "missing: index commentaries: match + sequence": () => connect(Commentary, []),
     "missing: collection deliveries": () => connect(Delivery, null),
-    "missing: team Demo Rockets": () => db.docs.Team.pop(),
+    "missing: team Australia": () => db.docs.Team.pop(),
     "missing: player ": () => db.docs.Player.pop(),
     "missing: simulation record": () => db.docs.Simulation.pop(),
     "similar index with other settings": () => {

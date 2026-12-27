@@ -244,7 +244,7 @@ const checkScore = async (db, id) => {
   const balls = await db.collection("deliveries").countDocuments({ match: stored._id });
   assert.equal(lastSequence, balls);
   assert.deepEqual([match.status, match.result], [stored.status, stored.result]);
-  assert.deepEqual([match.team1.name, match.team2.name], ["Demo Comets", "Demo Rockets"]);
+  assert.deepEqual([match.team1.name, match.team2.name], ["India", "Australia"]);
   assert.deepEqual(await getOk("/demo"), { match });
   assert.deepEqual(await getOk(`/${id}`), { match });
   return { match, current: now };

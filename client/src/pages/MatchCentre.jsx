@@ -129,6 +129,13 @@ export default function MatchCentre() {
         </p>
       )}
 
+      {match.isSimulated && !isSampleMode && (
+        <p className="mb-4 rounded-lg border border-night-700 bg-night-850 px-4 py-2.5 text-sm text-night-200">
+          <strong className="font-semibold text-white">Simulated match.</strong> The team and player names are
+          real, but every ball, score and result is made up.
+        </p>
+      )}
+
       <div className="grid gap-4 lg:grid-cols-3">
         <div className="space-y-4 lg:col-span-2">
           <Scoreboard match={match} />

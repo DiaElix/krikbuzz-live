@@ -14,12 +14,12 @@ const Innings = require("../models/Innings");
 const Delivery = require("../models/Delivery");
 const Commentary = require("../models/Commentary");
 const Simulation = require("../models/Simulation");
-const { DEMO_TEAMS } = require("../simulator/demoData");
+const { DEMO_TEAMS, VENUE } = require("../simulator/demoData");
 const { playTurn } = require("../simulator/playTurn");
 
 const { ObjectId } = mongoose.Types;
 const MODELS = [Team, Player, Match, Innings, Delivery, Commentary, Simulation];
-const [COMETS, ROCKETS] = DEMO_TEAMS;
+const [INDIA, AUSTRALIA] = DEMO_TEAMS;
 const HIDDEN = { createdAt: new Date(), updatedAt: new Date(), __v: 0, notes: "private" };
 
 // ---- The pretend database ----
@@ -90,13 +90,13 @@ const id = (text) => new ObjectId(text);
 const addMatch = (values = {}) => {
   const match = {
     _id: newId(),
-    team1: id(COMETS.record._id),
-    team2: id(ROCKETS.record._id),
+    team1: id(INDIA.record._id),
+    team2: id(AUSTRALIA.record._id),
     format: "T20",
-    venue: "Demo Oval",
+    venue: VENUE,
     startTime: new Date("2026-12-24T10:00:00Z"),
     status: "live",
-    tossWinner: id(COMETS.record._id),
+    tossWinner: id(INDIA.record._id),
     tossDecision: "bat",
     currentInnings: 1,
     result: "",
@@ -111,7 +111,7 @@ const addMatch = (values = {}) => {
 };
 const batter = (team, place) => id(team.record.players[place - 1]);
 const addInnings = (match, inningsNumber, values = {}) => {
-  const [batting, bowling] = inningsNumber === 1 ? [COMETS, ROCKETS] : [ROCKETS, COMETS];
+  const [batting, bowling] = inningsNumber === 1 ? [INDIA, AUSTRALIA] : [AUSTRALIA, INDIA];
   const innings = {
     _id: newId(),
     match: match._id,
@@ -151,13 +151,13 @@ const person = (team, place) => {
 };
 const shown = (match, values = {}) => ({
   _id: String(match._id),
-  team1: summary(COMETS),
-  team2: summary(ROCKETS),
+  team1: summary(INDIA),
+  team2: summary(AUSTRALIA),
   format: "T20",
-  venue: "Demo Oval",
+  venue: VENUE,
   startTime: "2026-12-24T10:00:00.000Z",
   status: "live",
-  tossWinner: COMETS.record._id,
+  tossWinner: INDIA.record._id,
   tossDecision: "bat",
   currentInnings: 1,
   result: "",
@@ -226,8 +226,8 @@ test("GET /:id/score returns the stored score and who is playing", async () => {
       {
         inningsId: String(innings._id),
         inningsNumber: 1,
-        battingTeam: COMETS.record._id,
-        bowlingTeam: ROCKETS.record._id,
+        battingTeam: INDIA.record._id,
+        bowlingTeam: AUSTRALIA.record._id,
         runs: 12,
         wickets: 1,
         overs: 1.2,
@@ -238,9 +238,9 @@ test("GET /:id/score returns the stored score and who is playing", async () => {
     ],
     current: {
       inningsNumber: 1,
-      striker: person(COMETS, 1),
-      nonStriker: person(COMETS, 3),
-      bowler: person(ROCKETS, 8),
+      striker: person(INDIA, 1),
+      nonStriker: person(INDIA, 3),
+      bowler: person(AUSTRALIA, 8),
       freeHit: false,
       target: null,
     },
@@ -272,9 +272,9 @@ test("the second innings has a target, and the innings are in order", async () =
   ]);
   assert.deepEqual(current, {
     inningsNumber: 2,
-    striker: person(ROCKETS, 1),
-    nonStriker: person(ROCKETS, 3),
-    bowler: person(COMETS, 8),
+    striker: person(AUSTRALIA, 1),
+    nonStriker: person(AUSTRALIA, 3),
+    bowler: person(INDIA, 8),
     freeHit: true,
     target: 152,
   });
@@ -305,12 +305,12 @@ test("players who are null stay null: between overs, and after the last wicket",
   const match = addMatch();
   const innings = addInnings(match, 1, { bowler: null });
   const { current } = await getScore(match);
-  assert.deepEqual([current.striker, current.bowler], [person(COMETS, 1), null]);
+  assert.deepEqual([current.striker, current.bowler], [person(INDIA, 1), null]);
 
   const allOut = { status: "completed", wickets: 10, bowler: null };
   Object.assign(innings, allOut, { striker: null });
   assert.deepEqual((await getScore(match)).current.striker, null);
-  assert.deepEqual((await getScore(match)).current.nonStriker, person(COMETS, 3));
+  assert.deepEqual((await getScore(match)).current.nonStriker, person(INDIA, 3));
   Object.assign(innings, { striker: innings.nonStriker, nonStriker: null });
   assert.deepEqual((await getScore(match)).current.nonStriker, null);
 
@@ -326,12 +326,12 @@ test("a completed match keeps its last state", async () => {
     status: "completed",
     currentInnings: 2,
     deliveryCount: 245,
-    result: "Demo Rockets won by 4 wickets",
+    result: "Australia won by 4 wickets",
   });
   addInnings(match, 1, FINISHED);
   addInnings(match, 2, { status: "completed", runs: 152, wickets: 6 });
   const score = await getScore(match);
-  assert.equal(score.match.result, "Demo Rockets won by 4 wickets");
+  assert.equal(score.match.result, "Australia won by 4 wickets");
   assert.deepEqual(score.innings.map(({ status }) => status), ["completed", "completed"]);
   assert.deepEqual([score.current.target, score.lastSequence], [152, 245]);
 });
@@ -355,7 +355,7 @@ test("missing or damaged values are null, and nothing crashes", async () => {
     inningsId: String(innings._id),
     inningsNumber: 1,
     battingTeam: null,
-    bowlingTeam: ROCKETS.record._id,
+    bowlingTeam: AUSTRALIA.record._id,
     runs: null,
     wickets: null,
     overs: null,
@@ -393,7 +393,7 @@ test("two records of the current innings give no current innings", async () => {
     const match = addMatch({ currentInnings });
     if (inningsNumber === 2) addInnings(match, 1, FINISHED);
     addInnings(match, inningsNumber, { runs: 10 });
-    const other = addInnings(match, inningsNumber, { runs: 99, striker: batter(COMETS, 5) });
+    const other = addInnings(match, inningsNumber, { runs: 99, striker: batter(INDIA, 5) });
     for (const order of ["saved first", "saved last"]) {
       reads = [];
       const { innings, current, lastSequence } = await getScore(match);
@@ -733,7 +733,7 @@ const addBalls = (count, values = {}) => {
       ...HIDDEN,
       ...more,
     });
-  addText(0, "Demo Comets won the toss and chose to bat.");
+  addText(0, "India won the toss and chose to bat.");
   for (const sequence of upTo(1, count)) {
     docs.Delivery.push({
       _id: newId(),
@@ -742,9 +742,9 @@ const addBalls = (count, values = {}) => {
       sequence,
       overNumber: 0,
       ballNumber: sequence,
-      batter: batter(COMETS, 1),
-      nonStriker: batter(COMETS, 2),
-      bowler: batter(ROCKETS, 8),
+      batter: batter(INDIA, 1),
+      nonStriker: batter(INDIA, 2),
+      bowler: batter(AUSTRALIA, 8),
       runs: 1,
       extras: 0,
       extraType: null,
@@ -766,7 +766,7 @@ test("a delivery and a text show only their public fields", async () => {
   const { match } = addBalls(3);
   Object.assign(recordOf("Delivery", match, 2), {
     ...{ runs: 0, extras: 1, extraType: "wide", isLegalDelivery: false },
-    ...{ isWicket: true, wicketType: "stumped", dismissedPlayer: batter(COMETS, 1) },
+    ...{ isWicket: true, wicketType: "stumped", dismissedPlayer: batter(INDIA, 1) },
   });
   const { innings } = docs.Delivery[0];
   assert.deepEqual(await getPage(match, "deliveries?after=1&limit=1"), {
@@ -776,15 +776,15 @@ test("a delivery and a text show only their public fields", async () => {
         inningsId: String(innings),
         overNumber: 0,
         ballNumber: 2,
-        batter: person(COMETS, 1)._id,
-        nonStriker: person(COMETS, 2)._id,
-        bowler: person(ROCKETS, 8)._id,
+        batter: person(INDIA, 1)._id,
+        nonStriker: person(INDIA, 2)._id,
+        bowler: person(AUSTRALIA, 8)._id,
         runs: 0,
         extras: 1,
         extraType: "wide",
         isWicket: true,
         wicketType: "stumped",
-        dismissedPlayer: person(COMETS, 1)._id,
+        dismissedPlayer: person(INDIA, 1)._id,
         isLegalDelivery: false,
       },
     ],

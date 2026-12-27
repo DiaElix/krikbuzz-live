@@ -7,6 +7,7 @@
 const { inspect } = require("../scripts/prepareSimulator");
 const describeError = require("../utils/describeError");
 const { playTurn, SimulatorError, TURN_EVERY } = require("./playTurn");
+const { updateNames } = require("./updateNames");
 
 const MARGIN = 25; // milliseconds. Asking slightly too early would cost a whole extra wait.
 const MIN_WAIT = 1000; // after a commit, and if no ball was due
@@ -25,13 +26,19 @@ const explain = (error) => {
   }
 };
 
+// The names first, because the check compares them.
+const updateAndInspect = async () => {
+  await updateNames();
+  return inspect();
+};
+
 // "onTurn" is called after each ball that was saved, until stop() is called. It gets nothing,
 // because whoever wants to know the ball must read it from the database. Tests pass the
 // other functions.
 const createSimulator = ({
   onTurn = () => {},
   play = playTurn,
-  check = inspect,
+  check = updateAndInspect,
   clock = () => Date.now(),
   log = (line) => console.log(line),
   logError = (line) => console.error(line),
@@ -63,7 +70,7 @@ const createSimulator = ({
       };
     });
 
-  // Only reads. What is missing or wrong must be put right by a person.
+  // Changes nothing but the names. What is missing or wrong must be put right by a person.
   const isPrepared = async () => {
     try {
       const { isReady, conflicts, missing } = await check();
@@ -101,7 +108,8 @@ const createSimulator = ({
 
   const run = async () => {
     if (isStopping) return;
-    // stop() may end this wait, because the check only reads. A turn is never left alone.
+    // stop() may end this wait, because the check only reads, or
+    // changes all names or none. A turn is never left alone.
     const isReady = await Promise.race([isPrepared(), checkEnded]);
     if (!isReady || isStopping) return;
     write(log, "started");

@@ -7,7 +7,7 @@ const Delivery = require("../models/Delivery");
 const Commentary = require("../models/Commentary");
 const Simulation = require("../models/Simulation");
 const { inTransaction, claimTeams } = require("../utils/transaction");
-const { DEMO_TEAMS, bowlersOf } = require("./demoData");
+const { DEMO_TEAMS, PREVIOUS, VENUE, bowlersOf } = require("./demoData");
 const { startInnings, startOver, playBall, oversFrom } = require("./scoring");
 const { randomBall, randomBowler } = require("./randomBall");
 const text = require("./commentary");
@@ -20,7 +20,8 @@ const text = require("./commentary");
 const TURN_EVERY = 2200; // milliseconds, from start to start. Viewers must get a ball every 3 s.
 const MIN_GAP = 1000; // milliseconds, from the end of the work to the next start
 
-const VENUE = "Demo Oval";
+// A match that began before the names were changed keeps its venue.
+const VENUES = [VENUE, ...PREVIOUS.map(({ venue }) => venue)];
 
 // Something is missing or wrong in the database, so trying again will not help. A person
 // must look at it. Nothing is repaired and no match is abandoned.
@@ -98,7 +99,7 @@ const checkMatchFields = (match) => {
     team1: textId(match.team1) === teamIds[0],
     team2: textId(match.team2) === teamIds[1],
     format: match.format === "T20",
-    venue: match.venue === VENUE,
+    venue: VENUES.includes(match.venue),
     startTime: startTime instanceof Date && !Number.isNaN(startTime.getTime()),
     tossWinner: teamIds.includes(textId(match.tossWinner)),
     tossDecision: ["bat", "bowl"].includes(match.tossDecision),
@@ -478,10 +479,13 @@ const checkFinished = async (match, session) => {
   stopIf(match.currentInnings !== 2, "The finished demo match is damaged: currentInnings");
   const { allInnings } = await checkScores(match, match.deliveryCount, 2, session);
   const [first, second] = allInnings;
-  const [firstTeam, secondTeam] = allInnings.map((innings) => teamOf(innings.battingTeam));
-  const { name } = firstTeam.record;
-  const result = text.resultText(name, first, secondTeam.record.name, second);
-  stopIf(match.result !== result, "The finished demo match is damaged: result");
+  // The result may have been written with the names from before a change.
+  const isFirst = teamOf(first.battingTeam) === DEMO_TEAMS[0];
+  const names = [DEMO_TEAMS.map(({ record }) => record.name), ...PREVIOUS.map(({ teams }) => teams)];
+  const results = names.map(([one, two]) =>
+    text.resultText(isFirst ? one : two, first, isFirst ? two : one, second)
+  );
+  stopIf(!results.includes(match.result), "The finished demo match is damaged: result");
 };
 
 // ---- Saving ----

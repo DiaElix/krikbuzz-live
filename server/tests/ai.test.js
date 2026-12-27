@@ -221,6 +221,12 @@ test("common questions are answered without Gemini, and others are refused", asy
   for (const [id, questions] of Object.entries(cases)) {
     for (const question of questions) assert.equal(await ask(question), textOf(id), question);
   }
+  // Several players can share a first name, and a full name is only one of them.
+  const inglis = { number: 1, batting: "Reds", bowling: "Blues", isOver: false,
+    balls: [ball({ batter: "Josh Inglis", nonStriker: "Josh Hazlewood", runs: 2 })] };
+  const joshes = factsOf({ ...DATA, innings: [inglis] });
+  assert.match(await ask("How many runs has Josh Inglis scored?", joshes), /^Josh Inglis is not out on 2 runs[^.]*\.$/);
+  assert.match(await ask("How many runs has Josh scored?", joshes), /Inglis.*Hazlewood/);
   // Which innings is meant
   const second = { number: 2, batting: "Blues", bowling: "Reds", isOver: false, balls: [ball({ batter: "Fay Late", runs: 6 })] };
   const chase = factsOf({ ...DATA, innings: [{ ...DATA.innings[0], isOver: true }, second] });
@@ -232,6 +238,10 @@ test("common questions are answered without Gemini, and others are refused", asy
     ["Who is the top scorer?", "topScorer2"],
     ["How many wickets did the chasing team lose?", "wickets2"],
     ["What was the target?", "target"],
+    ["What is Reds' score?", "score1"],
+    ["Who is the top scorer for Reds?", "topScorer1"],
+    ["Who is the best bowler for Reds?", "bestBowler2"],
+    ["Who is the best bowler for Blues?", "bestBowler1"],
   ]) {
     assert.equal(await ask(question, chase), textOf(id, chase), question);
   }

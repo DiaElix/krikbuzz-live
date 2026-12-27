@@ -15,13 +15,13 @@ const Innings = require("../models/Innings");
 const Delivery = require("../models/Delivery");
 const Commentary = require("../models/Commentary");
 const Simulation = require("../models/Simulation");
-const { DEMO_TEAMS, bowlersOf } = require("../simulator/demoData");
+const { DEMO_TEAMS, PREVIOUS, bowlersOf } = require("../simulator/demoData");
 const { startInnings, startOver, playBall } = require("../simulator/scoring");
 const { randomBall, randomBowler } = require("../simulator/randomBall");
 const { prepareSimulator, confirmInTerminal, run } = require("../scripts/prepareSimulator");
 
 const MODELS = [Team, Player, Match, Innings, Delivery, Commentary, Simulation];
-const [COMETS, ROCKETS] = DEMO_TEAMS;
+const [INDIA, AUSTRALIA] = DEMO_TEAMS;
 const NEW_INDEXES = [
   "innings: match + inningsNumber (unique)",
   "deliveries: match + sequence (unique)",
@@ -29,8 +29,8 @@ const NEW_INDEXES = [
 ];
 const PLAYER_LINES = DEMO_TEAMS.flatMap(({ players }) => players.map(({ name }) => `player ${name}`));
 const RECORD_LINES = [
-  "team Demo Comets",
-  "team Demo Rockets",
+  "team India",
+  "team Australia",
   ...PLAYER_LINES,
   "simulation record",
 ];
@@ -156,18 +156,35 @@ test("the demo teams are complete, valid and always the same", async () => {
   assert.equal(new Set(ids).size, 24);
   assert.equal(new Set(names).size, 22);
   assert.ok(ids.every((id) => /^de30{18}[12][01]\d$/.test(id)), ids.join());
-  // Changing any of these would make every prepared database conflict.
+  // The IDs must never change. For other names, see the top of demoData.js.
   assert.deepEqual(
     DEMO_TEAMS.map(({ record }) => [record._id, record.name, record.shortName]),
     [
-      ["de3000000000000000000100", "Demo Comets", "DCOM"],
-      ["de3000000000000000000200", "Demo Rockets", "DRKT"],
+      ["de3000000000000000000100", "India", "IN"],
+      ["de3000000000000000000200", "Australia", "AU"],
     ]
   );
 });
 
+test("the names suit the commentary, the checks and the database", () => {
+  const surnames = DEMO_TEAMS.flatMap(({ players }) => players.map(({ name }) => name.split(" ").at(-1)));
+  assert.equal(new Set(surnames).size, 22);
+  const shortNames = DEMO_TEAMS.map(({ record }) => record.shortName);
+  assert.ok(!shortNames.some((name) => ["IND", "AUS"].includes(name))); // the sample teams have them
+  for (const { teams, shortNames: old, venue } of PREVIOUS) {
+    assert.deepEqual([teams.length, old.length, typeof venue], [2, 2, "string"]);
+  }
+});
+
+test("teams with the same names but other short names are no conflict", async () => {
+  // The sample teams of "npm run seed" are also India and Australia.
+  setUp({ docs: { Team: [{ _id: newId(), name: "India", shortName: "IND", players: [] }] } });
+  const { succeeded, output } = await prepare(yes);
+  assert.equal(succeeded, true, output);
+});
+
 test("the scoring engine and the Innings model accept the demo teams", async () => {
-  for (const [batting, bowling] of [[COMETS, ROCKETS], [ROCKETS, COMETS]]) {
+  for (const [batting, bowling] of [[INDIA, AUSTRALIA], [AUSTRALIA, INDIA]]) {
     const teams = { battingOrder: batting.record.players, bowlers: bowlersOf(bowling) };
     let state = startInnings({ ...teams, target: null });
     await new Innings({
@@ -319,11 +336,11 @@ test("matching records are kept, and only missing ones are added", async () => {
     nextBallAt: new Date("2026-01-01T00:00:00Z"),
     turn: 412,
   };
-  const comets = savedTeam(COMETS, { __v: 5 });
-  const players = savedPlayers(COMETS);
+  const india = savedTeam(INDIA, { __v: 5 });
+  const players = savedPlayers(INDIA);
   const db = setUp({
     docs: {
-      Team: [comets],
+      Team: [india],
       Player: players.slice(0, 9),
       Match: [{ _id: running.match, isDemo: true }],
       Simulation: [running],
@@ -341,7 +358,7 @@ test("matching records are kept, and only missing ones are added", async () => {
 
   assert.deepEqual(section(output, "Added"), [
     ...NEW_INDEXES.map((index) => `index ${index}`),
-    "team Demo Rockets",
+    "team Australia",
     ...PLAYER_LINES.slice(9),
   ]);
 
@@ -368,7 +385,7 @@ test("it lists only what it really added", async () => {
     ready.indexes[name] = [{ v: 2, key, name: `custom_${i}`, ...(unique && { unique }) }];
   });
   const cases = [
-    [{ docs: { Player: ready.docs.Player.toSpliced(3, 1) } }, ["player Benno Larkhollow"]],
+    [{ docs: { Player: ready.docs.Player.toSpliced(3, 1) } }, ["player Suryakumar Yadav"]],
     [{ docs: { Simulation: [] } }, ["simulation record"]],
     [{ indexes: { Delivery: [] } }, [`index ${NEW_INDEXES[1]}`]],
     [{ docs: { Simulation: [] }, indexes: { Simulation: null } },
@@ -388,17 +405,16 @@ test("it lists only what it really added", async () => {
 // ---- Conflicts ----
 
 test("conflicting records stop it before it asks or writes", async () => {
-  const [player] = savedPlayers(COMETS);
+  const [player] = savedPlayers(INDIA);
   const real = { _id: newId(), name: "Real XI", shortName: "RXI", players: [] };
   const matchId = newId();
   const simulation = { _id: "demo", match: matchId, nextBallAt: new Date(), turn: 1 };
   const cases = [
-    [{ Team: [{ ...real, name: "demo COMETS" }] }, /already uses the name or short name/],
-    [{ Team: [{ ...real, shortName: "DRKT" }] }, /already uses the name or short name/],
-    [{ Team: [savedTeam(COMETS, { name: "Secret Name" })] }, /different name$/],
-    [{ Team: [savedTeam(COMETS, { shortName: "ABC", country: "X" })] }, /shortName, country$/],
-    [{ Team: [savedTeam(COMETS, { logo: "https://x.example/a.png" })] }, /different logo$/],
-    [{ Team: [savedTeam(COMETS, { players: [] })] }, /different players$/],
+    [{ Team: [{ ...real, shortName: "AU" }] }, /already uses the short name/],
+    [{ Team: [savedTeam(INDIA, { name: "Secret Name" })] }, /different name$/],
+    [{ Team: [savedTeam(INDIA, { shortName: "ABC", country: "X" })] }, /shortName, country$/],
+    [{ Team: [savedTeam(INDIA, { logo: "https://x.example/a.png" })] }, /different logo$/],
+    [{ Team: [savedTeam(INDIA, { players: [] })] }, /different players$/],
     [{ Player: [{ ...player, name: "Secret Name" }] }, /different name$/],
     [{ Player: [{ ...player, role: "Bowler" }] }, /different role$/],
     [{ Player: [{ ...player, team: newId() }] }, /different team$/],
@@ -532,7 +548,7 @@ test("the order and direction of an index's fields must be right", async () => {
 test("changes made while it is asking are noticed", async () => {
   const db = setUp();
   const { succeeded, output } = await prepare(async () => {
-    db.docs.Team.push({ _id: newId(), name: "Demo Comets", shortName: "NEW", players: [] });
+    db.docs.Team.push({ _id: newId(), name: "Other", shortName: "IN", players: [] });
     return true;
   });
   assert.equal(succeeded, false);
@@ -593,16 +609,16 @@ test("if one record cannot be saved, none are", async (t) => {
 });
 
 test("a conflict or a failed commit in the transaction saves nothing", async (t) => {
-  // Somebody adds a team with the same name after the last look.
+  // Somebody adds a team with the same short name after the last look.
   let db = setUp();
   const createIndex = Commentary.collection.createIndex;
   t.mock.method(Commentary.collection, "createIndex", async (...args) => {
-    db.docs.Team.push({ _id: newId(), name: "Demo Rockets", shortName: "NEW", players: [] });
+    db.docs.Team.push({ _id: newId(), name: "Other", shortName: "AU", players: [] });
     return createIndex(...args);
   });
   let result = await prepare(yes);
   assert.equal(result.succeeded, false);
-  assert.match(result.output, /^Failed: New conflict: Team \w+ already uses the name/m);
+  assert.match(result.output, /^Failed: New conflict: Team \w+ already uses the short name/m);
   assert.deepEqual([db.docs.Team.length, db.docs.Player.length], [1, 0]);
   assert.deepEqual([...transactions], ["start", "abort", "end"]);
 
@@ -635,8 +651,8 @@ const NOT_APPROVED = "Failed: Not missing in the report you approved, but missin
 // Two players and the second team are missing, and so is each item in "without".
 const partlyReady = (without = []) => ({
   docs: {
-    Team: [savedTeam(COMETS)],
-    Player: savedPlayers(COMETS).slice(0, 9),
+    Team: [savedTeam(INDIA)],
+    Player: savedPlayers(INDIA).slice(0, 9),
     Simulation: without.includes("Simulation")
       ? []
       : [{ _id: "demo", match: null, nextBallAt: new Date(), turn: 3 }],
@@ -645,9 +661,9 @@ const partlyReady = (without = []) => ({
 });
 
 test("what is deleted while it is asking is not brought back", async () => {
-  const [, secondPlayer] = COMETS.players;
+  const [, secondPlayer] = INDIA.players;
   const cases = [
-    ["team Demo Comets", (db) => db.docs.Team.shift()],
+    ["team India", (db) => db.docs.Team.shift()],
     [`player ${secondPlayer.name}`, (db) => db.docs.Player.splice(1, 1)],
     ["simulation record", (db) => db.docs.Simulation.pop()],
   ];
@@ -696,7 +712,7 @@ test("a team deleted during the transaction is not brought back", async (t) => {
   t.mock.method(Simulation.collection, "findOne", async (filter, options) => {
     const found = await findOne(filter, options);
     if (options?.session && !afterDeletion) {
-      await Team.collection.deleteOne({ _id: COMETS.record._id });
+      await Team.collection.deleteOne({ _id: INDIA.record._id });
       afterDeletion = db.copy();
     }
     return found;
@@ -704,7 +720,7 @@ test("a team deleted during the transaction is not brought back", async (t) => {
   let result = await prepare(yes);
   assert.deepEqual(afterDeletion.Team, []);
   assert.equal(result.succeeded, false);
-  assert.ok(result.output.includes(`${NOT_APPROVED}: team Demo Comets\n`), result.output);
+  assert.ok(result.output.includes(`${NOT_APPROVED}: team India\n`), result.output);
   assert.deepEqual([...transactions], ["start", "abort", "start", "abort", "end"]);
   assert.deepEqual(db.copy(), afterDeletion, "It inserted records");
 
@@ -738,7 +754,7 @@ const failFirstCommit = (t, change) => {
 };
 
 test("starting the transaction again never adds more than was approved", async (t) => {
-  const [firstPlayer] = COMETS.players;
+  const [firstPlayer] = INDIA.players;
   const db = setUp(partlyReady(["Simulation"]));
   let afterDeletion;
   failFirstCommit(t, async () => {
@@ -755,13 +771,13 @@ test("starting the transaction again never adds more than was approved", async (
 
 test("approved items that somebody else adds first are skipped and kept", async (t) => {
   const theirs = { _id: "demo", match: null, nextBallAt: new Date("2026-01-01"), turn: 9 };
-  const rockets = savedTeam(ROCKETS, { __v: 4 });
+  const australia = savedTeam(AUSTRALIA, { __v: 4 });
 
   // While it is asking.
   let db = setUp(partlyReady(["Simulation"]));
   let result = await prepare(async () => {
     db.docs.Simulation.push(theirs);
-    db.docs.Team.push({ ...rockets });
+    db.docs.Team.push({ ...australia });
     return true;
   });
   assert.equal(result.succeeded, true, result.output);
@@ -775,7 +791,7 @@ test("approved items that somebody else adds first are skipped and kept", async 
   db = setUp(partlyReady(["Simulation"]));
   failFirstCommit(t, async () => {
     db.docs.Simulation.push(theirs);
-    db.docs.Team.push({ ...rockets });
+    db.docs.Team.push({ ...australia });
   });
   result = await prepare(yes);
   assert.equal(result.succeeded, true, result.output);
@@ -794,12 +810,12 @@ test("a deletion that the transaction cannot notice is reported afterwards", asy
   const db = setUp({ docs, indexes: { Simulation: [] } });
   const insertOne = Simulation.collection.insertOne;
   t.mock.method(Simulation.collection, "insertOne", async (...args) => {
-    await Team.collection.deleteOne({ _id: COMETS.record._id });
+    await Team.collection.deleteOne({ _id: INDIA.record._id });
     return insertOne(...args);
   });
   const { succeeded, output } = await prepare(yes);
   assert.equal(succeeded, false);
-  assert.match(output, /^Failed: The final check failed: missing: team Demo Comets$/m);
+  assert.match(output, /^Failed: The final check failed: missing: team India$/m);
   assert.deepEqual([db.docs.Team.length, db.docs.Simulation.length], [1, 1]);
 });
 
@@ -900,7 +916,7 @@ test("--apply writes only after exactly yes", async (t) => {
 
 test("a conflict or an error gives a failing exit code and a safe message", async (t) => {
   for (const args of [[], ["--apply"]]) {
-    const team = { _id: newId(), name: "Demo Comets", shortName: "ABC", players: [] };
+    const team = { _id: newId(), name: "Other", shortName: "IN", players: [] };
     const db = setUp({ docs: { Team: [team] } });
     const result = await runCommand(t, db, args, "yes\n");
     assert.match(result.output, /Stopped because of the conflicts/);

@@ -41,6 +41,7 @@ export function toMatch({ match, innings, current }) {
     venue: match.venue,
     status: match.status,
     result: match.result,
+    isSimulated: match.isSimulated === true,
     teams,
     innings: innings.map((entry) => ({
       id: entry.inningsId,

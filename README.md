@@ -1,6 +1,6 @@
 # Krikbuzz Live
 
-A live cricket match centre. A simulator plays an invented T20 match without end, with a new ball about every 2.2 seconds. Fans see each ball live, chat, predict the next over and ask questions about the match.
+A live cricket match centre. A simulator plays an invented T20 match between India and Australia without end, with a new ball about every 2.2 seconds. Fans see each ball live, chat, predict the next over and ask questions about the match.
 
 **Live link:** https://krikbuzz-live-6ve6.onrender.com
 
@@ -46,7 +46,9 @@ npm run prepare-simulator -- --apply
 npm start
 ```
 
-`prepare-simulator` is needed once for each database. It lists what is missing, asks, and then adds the two demo teams, their players, the indexes and the simulator's record. It never changes or deletes existing data.
+`prepare-simulator` is needed once for each database. It lists what is missing, asks, and then adds the two teams, their players, the indexes and the simulator's record. It never changes or deletes existing data.
+
+The team and player names are real, but every ball, score and result is made up, and the page says so. All names are in [demoData.js](server/simulator/demoData.js). After a change there, the server renames the saved teams and players when it starts.
 
 **2. Page.** In a second terminal:
 

@@ -21,7 +21,7 @@ const runsText = ({ runs, extras, extraType }) => {
   return runs === 0 ? "no run" : bat;
 };
 
-// For example "Zev Copperlund to Tavi Brindlemoor: OUT! Tavi Brindlemoor is caught."
+// For example "Pat Cummins to Tilak Varma: OUT! Tilak Varma is caught."
 const ballText = (delivery, nameOf) => {
   const { batter, bowler, isWicket, wicketType, dismissedPlayer, runs, extras } = delivery;
   const start = `${nameOf(bowler)} to ${nameOf(batter)}: `;

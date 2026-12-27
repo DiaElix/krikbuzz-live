@@ -1,4 +1,4 @@
-// Prepares the database for the demo simulator: three indexes, two invented teams and
+// Prepares the database for the demo simulator: three indexes, two teams and
 // the simulation record. The server never does this by itself.
 //   npm run prepare-simulator              only looks, and changes nothing
 //   npm run prepare-simulator -- --apply   adds what is missing, after asking first
@@ -123,17 +123,16 @@ const checkRecords = async (session = null) => {
   result.teams = await Team.find({
     $or: [
       { _id: { $in: teamIds } },
-      { name: { $in: teamRecords.map(({ name }) => name) } },
       { shortName: { $in: teamRecords.map(({ shortName }) => shortName) } },
     ],
   })
-    .collation({ locale: "en", strength: 2 }) // "demo comets" is the same name
+    .collation({ locale: "en", strength: 2 }) // "in" is the same as "IN"
     .session(session)
     .lean();
   for (const team of result.teams) {
     const expected = teamRecords.find(({ _id }) => _id === String(team._id));
     if (!expected) {
-      conflicts.push(`Team ${team._id} already uses the name or short name of a demo team`);
+      conflicts.push(`Team ${team._id} already uses the short name of a demo team`);
       continue;
     }
     const wrong = differences(team, expected, TEAM_FIELDS);
