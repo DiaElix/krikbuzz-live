@@ -6,6 +6,8 @@ A live cricket match centre. A simulator plays an invented T20 match without end
 
 It runs on a free server. If nobody has used it for 15 minutes, the first visit can take about a minute.
 
+[Test logins](#test-logins) · [Feature status](#feature-status) · [Setup](#run-it-on-your-computer) · [Architecture](ARCHITECTURE.md) · [AI usage log](#ai-usage-log)
+
 ## What it does
 
 - **Live score:** scoreboard, ball feed and commentary. After a lost connection, the page loads what it missed.
@@ -14,6 +16,37 @@ It runs on a free server. If nobody has used it for 15 minutes, the first visit 
 - **Fan chat:** abusive messages are refused, and each fan can send 5 messages in 10 seconds.
 - **AI:** livelier commentary, "Ask the Match", and a summary with 3 highlights after each innings.
 - **Accounts:** watching and asking need no account. Chatting and predicting do.
+
+## Test logins
+
+| Role | Email | Password |
+|---|---|---|
+| Fan | `fan.test@example.com` | `KrikFan-Demo-2026` |
+| Admin | given privately with the submission | |
+
+The fan login is a shared test account with made-up details. You can also sign up with your own.
+
+The admin login is not in this public file, because an admin can change and delete matches and teams. To see that the server checks the role, send `POST /api/matches/demo/simulate` with the fan's token. The answer is 403.
+
+## Feature status
+
+| | Feature | Status | Notes |
+|---|---|---|---|
+| M1 | Sign-up, login, roles | Done | The server reads the role from the database on every protected request |
+| M2 | Live feed and scoreboard | Done | Every ball is stored with a number. Only legal balls count towards the over. |
+| M3 | Realtime and reconnect | Done | Live test below |
+| M4 | Predictions and leaderboard | Done | One prediction for each fan and over, locked when the over starts |
+| M5 | Fan chat | Done | 5 messages in 10 seconds, and abuse gets a 422 |
+| M6 | AI commentary | Done, with a daily limit | Every ball has a line. Gemini writes it only while somebody watches and until the free daily limit is used up. Otherwise the line comes from code. |
+| M6 | Ask the match | Done | Answers come from stored balls. Anything else is refused. |
+| M7 | Mobile page, loading, empty and error states, accessibility basics | Done | Not tested with a real screen reader |
+| G1 | Two servers with Redis | Not built | Two servers can share a match through MongoDB. This was tested only locally. Live chat reaches only fans on the same server. |
+| G2 | Innings summary with 3 highlights | Done | Gemini words it within a daily limit. Otherwise it comes from code. |
+| Bonus | Voice "Ask the match" | Done | Needs Chrome, Edge or Safari |
+| Bonus | Push notifications for wickets | Not built | |
+| Bonus | Offline scorecard (PWA) | Not built | |
+
+**Live test on 27 December 2026:** 50 viewers watched the live link for 80 seconds. All 50 connected, and no ball was lost or out of order. From the creation of a ball until all 50 had it took 0.80 seconds in the middle case and 0.97 seconds at most. The longest gap between two balls was 2.42 seconds. 10 viewers left for 12 seconds, came back and got every ball they had missed.
 
 ## Tech stack
 
@@ -29,6 +62,13 @@ It runs on a free server. If nobody has used it for 15 minutes, the first visit 
 ## Run it on your computer
 
 You need Node.js (version 26 was used) and a MongoDB database. It must be Atlas or another replica set, because the server uses transactions.
+
+Get the code:
+
+```
+git clone https://github.com/DiaElix/krikbuzz-live.git
+cd krikbuzz-live
+```
 
 **1. Server.** In the first terminal:
 
@@ -101,17 +141,7 @@ node scripts/checkLive.js http://localhost:5000 50 45
 
 ## Architecture
 
-```
- Simulator --saves a ball--> MongoDB Atlas
-     |                            |
-     | "look now"                 | reads the saved ball
-     v                            v
- Live updates (WebSocket) ------------> every viewer's page
-                                           |
- Express REST API <--loads, chat, predict, ask
-     |
-     +--> Gemini, only for texts and for checking chat
-```
+[ARCHITECTURE.md](ARCHITECTURE.md) has the diagram, the data model and the trade-offs. In short:
 
 - **Saved first, sent second.** The simulator saves a ball, its commentary and the score in one transaction. Only then do the live updates read it from the database and send it. A ball that was not saved can never be shown.
 - **The database is the only source of truth.** After a restart, the match goes on from the last saved ball.
@@ -225,3 +255,34 @@ This is worked out from the code and small tests. It was not tested with 100,000
 - **Refused WebSocket connections close late.** For a wrong address, the error message comes at once. On Render the connection then stays open for about 20 seconds and ends with code 1006 instead of 1008. The server cuts it off after 1 second, but this does not seem to get through Render's proxy. The page does not wait for it.
 - **Emails are not checked.** Anybody can sign up with an address that is not theirs.
 - **Only the demo match is live.** Other matches can be saved and shown, but nothing plays them.
+
+## AI usage log
+
+AI was used in two ways: to build the project, and inside the app.
+
+### Building it: Claude Code
+
+Claude Code, an AI coding tool, was used for code, tests and documents. The Git history shows where: 15 of the first 38 commits name Claude as co-author. The other 23 do not have that line, but this does not mean that they were made without AI.
+
+| Date (2026) | Work | Commits that name Claude |
+|---|---|---|
+| 23 December | Express server, database models, first tests | 3 of 3 |
+| 24 December | Login, teams and matches, scoring engine, simulator, score API, WebSocket hub | 4 of 24 |
+| 25 December | Simulator checks, web page | 0 of 3 |
+| 26 December | Required API and ball stream, predictions, chat, AI features, deployment, README | 7 of 7 |
+| 27 December | Voice "Ask the match" ([pull request 1](https://github.com/DiaElix/krikbuzz-live/pull/1)) | 1 of 1 |
+
+ARCHITECTURE.md and the test logins, feature status and AI usage log in this README were also written with Claude Code.
+
+The work was checked with the automated tests in [server/tests](server/tests) and [client/tests](client/tests), and with the live test above.
+
+### Inside the app: Google Gemini
+
+| Use | What Gemini gets | What keeps it safe |
+|---|---|---|
+| Commentary | The names and result of 8 balls | Code checks each line. The simple line stays if the check fails. |
+| Ask the match | Finished facts and the question | Code checks the answer against the facts |
+| Innings summary | Facts about that innings | The same check |
+| Chat check | The text of a message, without the fan's name | A word list runs first, and works alone if Gemini does not answer |
+
+The models are `gemini-3.5-flash-lite` and `gemini-3.1-flash-lite`. The instructions given to them are in the code: [commentator.js](server/services/commentator.js), [ask.js](server/services/ask.js), [summaries.js](server/services/summaries.js) and [moderation.js](server/services/moderation.js).
